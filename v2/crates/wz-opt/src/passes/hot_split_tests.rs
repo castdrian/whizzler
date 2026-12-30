@@ -7,7 +7,7 @@ use wz_target::OptLevel;
 
 use super::HotFastPathSplitPass;
 use crate::passes::InlinePass;
-use crate::pipeline::{AnalysisCache, ModulePass, OptPipeline, OptPipelineConfig};
+use crate::pipeline::{AnalysisCache, ModulePass, OptPipeline, OptPipelineConfig, PreservedAnalyses};
 
 fn test_target() -> TargetSpec {
     TargetSpec::parse("aarch64-apple-darwin").unwrap()
@@ -41,8 +41,7 @@ fn emit_arith_chain(
     acc
 }
 
-#[test]
-fn single_entry_single_exit_cold_void_arm_outlines_cleanly() {
+fn growing_when_full() -> (Module, wz_ir::FuncId) {
     let target = test_target();
     let mut mb = ModuleBuilder::new(target);
 
@@ -105,7 +104,21 @@ fn single_entry_single_exit_cold_void_arm_outlines_cleanly() {
         fb.finish();
     }
 
-    let mut module = mb.finish();
+    (mb.finish(), fid)
+}
+
+#[test]
+fn a_whole_program_keeps_a_cold_arm_that_needs_several_arguments() {
+    let (mut module, _) = growing_when_full();
+    let cfg = OptPipelineConfig { whole_program: true, ..OptPipelineConfig::for_level(OptLevel::Aggressive, test_target()) };
+    let preserved = HotFastPathSplitPass.run(&mut module, &cfg, &mut AnalysisCache::new(), None).unwrap();
+    assert_eq!(preserved, PreservedAnalyses::ALL);
+}
+
+#[test]
+fn single_entry_single_exit_cold_void_arm_outlines_cleanly() {
+    let target = test_target();
+    let (mut module, fid) = growing_when_full();
     verify_module(&module).unwrap();
     let insts_before = live_inst_count(&module, fid);
     assert!(insts_before >= 65);

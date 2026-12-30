@@ -33,11 +33,6 @@ const MAX_TOTAL_SPLITS: usize = 192;
 const MIN_CALLER_BLOCKS: usize = 4;
 /// Minimum live instruction count for a function to be eligible for hot-fast-path splitting.
 const MIN_CALLER_LIVE_INSTS: usize = 60;
-/// Maximum live-in SSA arguments forwarded to an outlined cold helper.
-/// Raised to 16 so multi-slice fallback arms (e.g. two slice pairs + scratch pointers + hoisted
-/// struct fields + metadata) outline cleanly; argument marshaling executes only inside the
-/// out-of-line trampoline block.
-const MAX_LIVE_IN: usize = 16;
 /// Minimum non-meta (non-const, non-lifetime) instructions in any outlined region.
 const MIN_REGION_SUBSTANTIVE_INSTS: usize = 6;
 /// Minimum live instructions for a heavy fallback arm opposite a lighter fast path.
@@ -96,6 +91,7 @@ pub(crate) fn run_hot_split(
         (*analyses.cold_or_noreturn_arc(module)).clone();
     let effects = analyses.effects_arc(module);
     let mut used_names: Option<FxHashSet<String>> = None;
+    let max_live_in = super::hot_split_sig::max_live_in(cfg);
     let mut total_splits = 0usize;
     let mut changed = false;
 
@@ -118,6 +114,7 @@ pub(crate) fn run_hot_split(
                 caller_id,
                 &cold_or_noreturn,
                 Some(effects.as_ref()),
+                max_live_in,
             ) else {
                 break;
             };
@@ -693,6 +690,7 @@ fn select_best_split_candidate(
     caller_id: FuncId,
     cold_or_noreturn: &FxHashSet<FuncId>,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    max_live_in: usize,
 ) -> Option<SplitPlan> {
     let func = module.defined_func(caller_id)?;
     let pre = FnPrecomp::compute(module, func, cold_or_noreturn, effects)?;
@@ -750,7 +748,7 @@ fn select_best_split_candidate(
 
     let mut best: Option<SplitPlan> = None;
     for entry_bb in entries {
-        if let Some(plan) = evaluate_candidate(func, &pre, entry_bb)
+        if let Some(plan) = evaluate_candidate(func, &pre, entry_bb, max_live_in)
             && best.as_ref().is_none_or(|b| plan.score > b.score)
         {
             best = Some(plan);
@@ -791,7 +789,7 @@ fn branch_weight_for_edge(func: &Function, pred: BlockId, target: BlockId) -> Op
 
 /// Evaluates whether the dominated single-entry region `R = D(entry_bb)` is profitable
 /// and 100% safe to outline.
-fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Option<SplitPlan> {
+fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId, max_live_in: usize) -> Option<SplitPlan> {
     let ei = entry_bb.index();
     let region_insts = pre.subtree_insts[ei];
     let region_substantive = pre.subtree_substantive[ei];
@@ -974,7 +972,7 @@ fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Op
     let (live_in, remat_vals, r_local_slots) = analyze_live_in_and_slots(
         func, pre, &region_blocks, &in_region, pred_max_loop_depth, &exit_mode, &cloned_tail_exits,
     )?;
-    if live_in.len() > MAX_LIVE_IN { return None; }
+    if live_in.len() > max_live_in { return None; }
     // Keep inlinable helpers from heuristically escaping `&Struct` params into `no_inline` splits
     // (tail-return SRet splits stay allowed: `tramp_bb` is cold and lowers to a sibling tail call).
     if !cold_class.is_cold && pre.caller_live_insts <= 1200

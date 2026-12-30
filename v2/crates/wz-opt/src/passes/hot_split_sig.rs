@@ -21,6 +21,20 @@ use crate::analysis::{CfgInfo, DomTree, LoopForest};
 use crate::passes::util::for_each_inst_value_use;
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
+/// Maximum live-in SSA arguments forwarded to an outlined cold helper.
+/// Raised to 16 so multi-slice fallback arms (e.g. two slice pairs + scratch pointers + hoisted
+/// struct fields + metadata) outline cleanly; argument marshaling executes only inside the
+/// out-of-line trampoline block.
+const MAX_LIVE_IN: usize = 16;
+/// The same limit for a whole program, where the trampolines and the prologues they lead to add up
+/// to more code than the callers lose.
+const MAX_WHOLE_PROGRAM_LIVE_IN: usize = 1;
+
+/// Most values a split-off function may take.
+pub(super) fn max_live_in(cfg: &crate::pipeline::OptPipelineConfig) -> usize {
+    if cfg.whole_program { MAX_WHOLE_PROGRAM_LIVE_IN } else { MAX_LIVE_IN }
+}
+
 /// Thresholds `(min_region_insts, min_substantive_insts, min_net_saved)` for cold-region
 /// outlining. Relaxed when outlining a cold tail-return region removes the sole call(s)
 /// from the caller, enabling `TailRecPass` -> sibling `TailCall` -> zero-frame leaf codegen.

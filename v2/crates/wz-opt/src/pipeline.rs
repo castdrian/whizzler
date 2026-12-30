@@ -415,6 +415,8 @@ pub struct OptPipelineConfig {
     pub pgo_profile: Option<Arc<WzPgoProfile>>,
     /// Enable IR-feature fast-reject guards on unchanged passes (default `true`).
     pub enable_feature_fast_reject: bool,
+    /// The module is linked as a whole program, where copies made for each crate add up.
+    pub whole_program: bool,
 }
 
 /// Resolves the effective optimization level for a single function given the crate/pipeline
@@ -472,7 +474,12 @@ impl OptPipelineConfig {
             pgo_mode: PgoMode::Off,
             pgo_profile: None,
             enable_feature_fast_reject: true,
+            whole_program: false,
         }
+    }
+
+    fn for_whole_program(level: OptLevel, target: TargetSpec) -> Self {
+        Self { whole_program: true, ..Self::for_level(level, target) }
     }
 
     /// Derives the per-function effective pipeline configuration from `func_level`.
@@ -1391,7 +1398,7 @@ impl OptPipeline {
     /// Early half of [`Self::for_post_lto`]; callers can demote `AvailableExternally`
     /// imports and GC dead internalized functions before [`Self::for_post_lto_late`].
     pub fn for_post_lto_early(level: OptLevel, target: TargetSpec) -> Self {
-        let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
+        let mut pipe = Self::empty(OptPipelineConfig::for_whole_program(level, target));
         match level {
             OptLevel::None => {}
             OptLevel::Less => {
@@ -1423,7 +1430,7 @@ impl OptPipeline {
     /// Late half of [`Self::for_post_lto`]: `HeapOpt`, main loop/scalar/vector passes,
     /// `SwitchLut`, `BisimulationIcf`, `StackColoring`, `SinkColdDefs`, and cold materialization.
     pub fn for_post_lto_late(level: OptLevel, target: TargetSpec) -> Self {
-        let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
+        let mut pipe = Self::empty(OptPipelineConfig::for_whole_program(level, target));
         match level {
             OptLevel::None => {}
             OptLevel::Less => {
@@ -1468,12 +1475,8 @@ impl OptPipeline {
         pipe.add_module_then_cleanup(
             InlinePass,
             vec![
-                Box::new(SroaMem2RegPass),
-                Box::new(InstCombinePass),
-                Box::new(GvnPass),
-                Box::new(SccpPass),
-                Box::new(CfgSimplifyPass),
-                Box::new(DseAdcePass),
+                Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(GvnPass),
+                Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
             ],
         );
         pipe.add_module_pass(InvokeToCallPass);
@@ -1755,10 +1758,7 @@ impl OptPipeline {
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
-            pipe.add_module_then_cleanup(
-                crate::passes::FramelessFastPathSplitPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_module_then_cleanup(crate::passes::FramelessFastPathSplitPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(
                 NarrowLoopArrayPass,
                 vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1808,7 +1808,7 @@ impl OptPipeline {
             PgoApplyPass, PgoInstrumentPass, SroaMem2RegPass,
         };
 
-        let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
+        let mut pipe = Self::empty(OptPipelineConfig::for_whole_program(level, target));
         if level == OptLevel::None {
             return pipe;
         }

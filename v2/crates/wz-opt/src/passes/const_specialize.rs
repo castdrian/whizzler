@@ -690,6 +690,20 @@ fn live_insts(func: &Function) -> usize {
     (0..func.blocks.len()).map(|bi| func.block_insts(BlockId::from_usize(bi)).count()).sum()
 }
 
+/// A copy of `func` with constants in place of the numbered parameters, folded as far as they go.
+pub(super) fn fold_constant_params(
+    func: &Function,
+    params: &[(usize, u128)],
+    module: &Module,
+    cfg: &OptPipelineConfig,
+) -> Result<Function, String> {
+    let consts: Vec<_> = params.iter().map(|&(i, bits)| (i, SpecConstVal::Int(bits, func.sig.params[i]))).collect();
+    let mut copy = func.clone();
+    materialize_const_params(&mut copy, &consts);
+    fold_clone(&mut copy, module, cfg)?;
+    Ok(copy)
+}
+
 /// Folds the constants of a new clone the way the pipeline's cleanup after this pass does.
 fn fold_clone(
     clone: &mut Function,
