@@ -11,6 +11,8 @@ use crate::enc::regs::Size;
 use crate::enc::reloc::RelocKind;
 
 const MAX_TAIL: usize = 32;
+/// The kind of branch in [`Key::Branch`] that reads the flags.
+const CONDITIONAL: u8 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
@@ -382,6 +384,7 @@ fn needs_flags(items: &[(usize, Key, u32)]) -> bool {
         match key {
             Key::Word(word) if word_reads_nzcv(word) => return true,
             Key::Word(word) if word_writes_nzcv(word) => return false,
+            Key::Branch { test: (CONDITIONAL, ..), .. } => return true,
             _ => {}
         }
     }
@@ -470,7 +473,7 @@ fn item_key(item: &Item, positions: &[Option<usize>]) -> Option<Key> {
             let test = match kind {
                 BranchKind::B => return Some(Key::Jump { position }),
                 BranchKind::Bl => (0, false, 0, 0),
-                BranchKind::BCond(cond) => (1, false, cond.enc() as u8, 0),
+                BranchKind::BCond(cond) => (CONDITIONAL, false, cond.enc() as u8, 0),
                 BranchKind::Cbz { nonzero, size, rt } => {
                     (2, nonzero, rt.index() as u8, u8::from(size == Size::X))
                 }
@@ -625,6 +628,37 @@ mod tests {
         });
         let selects = code.iter().filter(|&&word| word == CSEL_LO).count();
         assert_eq!(selects, 2);
+    }
+
+    #[test]
+    fn a_tail_never_starts_at_a_branch_on_earlier_flags() {
+        const CMP: [u32; 2] = [0xEB01_011F, 0xEB03_015F];
+        const CSET_LO: u32 = 0x9A9F_27E9;
+        const ADD: [u32; 2] = [0x8B02_0028, 0x8B04_006A];
+        const ADDS: [u32; 2] = [0xAB02_0028, 0xAB04_006A];
+        let mut a = Assembler::new();
+        let labels: Vec<Label> = (0..5).map(|_| a.new_label()).collect();
+        a.bind(labels[0]);
+        a.cbz(Size::X, Gpr::new(0), labels[2]);
+        for arm in 0..2 {
+            a.bind(labels[arm + 1]);
+            for word in [ADD[arm], CMP[arm], CSET_LO] {
+                a.items.push(Item::Word(word));
+            }
+            a.b_cond(crate::enc::regs::Cond::Lo, labels[3]);
+            a.b(labels[4]);
+        }
+        for &label in &labels[3..] {
+            a.bind(label);
+            step(&mut a, 1);
+            a.emit(A64Inst::ret());
+        }
+        let blocks: Vec<_> = labels.iter().map(|&l| (l, Heat::Cold)).collect();
+        let none: Option<&FxHashSet<u32>> = None;
+        a.merge_tails(&blocks, labels[0], &Limits::default(), none);
+        a.peephole_extra();
+        let has = |word: u32| a.items.iter().any(|item| matches!(item, Item::Word(w) if *w == word));
+        assert!(ADD.into_iter().all(has) && !ADDS.into_iter().any(has));
     }
 
     #[test]
