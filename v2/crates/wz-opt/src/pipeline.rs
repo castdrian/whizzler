@@ -1650,6 +1650,14 @@ impl OptPipeline {
                 vec![Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
         }
+        pipe.add_function_then_cleanup(
+            crate::passes::known_branch::KnownBranchPass,
+            vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass)],
+        );
+        pipe.add_function_then_cleanup(
+            crate::passes::known_select::KnownSelectPass,
+            vec![Box::new(InstCombinePass), Box::new(DseAdcePass)],
+        );
         pipe.add_function_pass(crate::passes::compare_scaled::CompareScaledPass);
         pipe.add_function_pass(ReassocPass);
         pipe.add_function_pass(refold::RefoldGvnPass);
@@ -1820,6 +1828,14 @@ impl OptPipeline {
                 vec![Box::new(GvnPass), Box::new(DseAdcePass)],
             );
         }
+        pipe.add_function_then_cleanup(
+            crate::passes::known_branch::KnownBranchPass,
+            vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass)],
+        );
+        pipe.add_function_then_cleanup(
+            crate::passes::known_select::KnownSelectPass,
+            vec![Box::new(InstCombinePass), Box::new(DseAdcePass)],
+        );
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) { pipe.add_module_pass(FastTailDispatchPass); }
         // Collapse newly nounwind invokes before merging drop glue.
         pipe.add_module_pass(InvokeToCallPass);

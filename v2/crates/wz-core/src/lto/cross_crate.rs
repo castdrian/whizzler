@@ -35,6 +35,10 @@ use crate::pre_lto::{
     ModuleSymbolSummary, WzModuleMeta, WzSymbolSummary, decode_wzlt_bundle_full,
 };
 
+/// Largest program, in functions before inlining, whose optimised partitions become one module
+/// again for the steps that need to see every caller.
+const MAX_MERGED_FUNCTIONS: usize = 250_000;
+
 /// Pure cross-crate LTO request passed from the thin `wz-mir` adapter into `libwhizzler_core`.
 #[derive(Clone, Debug)]
 pub struct CoreLtoRequest {
@@ -752,7 +756,7 @@ fn materialize_with_selection(
         };
         let merge_post_late = mode == WzLtoMode::Fat
             && tm.codegen_units == 1
-            && total_live_funcs <= 40_000;
+            && total_live_funcs <= MAX_MERGED_FUNCTIONS;
         let t_part = std::time::Instant::now();
         let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
         let part_ms = t_part.elapsed().as_millis();

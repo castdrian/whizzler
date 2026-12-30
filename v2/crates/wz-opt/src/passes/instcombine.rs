@@ -6353,9 +6353,16 @@ fn try_fold_three_way_cmp_zero(
     if def.op != Opcode::Select {
         return None;
     }
-    let (cand_a, cand_b, is_signed) = collect_ord_candidate(func, ord_v, 3)?;
+    let against_one = super::order_against_one::order_against_one(func, ord_v);
+    let (cand_a, cand_b, is_signed) = match against_one {
+        Some((x, one)) => (x, one, false),
+        None => collect_ord_candidate(func, ord_v, 3)?,
+    };
     let neg_one = mask_bits(!0u128, w);
-    let tri = eval_ord_expr(func, ord_v, w, neg_one, (cand_a, cand_b, is_signed), 3)?;
+    let tri = match against_one {
+        Some(_) => [-1, 0, 1],
+        None => eval_ord_expr(func, ord_v, w, neg_one, (cand_a, cand_b, is_signed), 3)?,
+    };
     let (lhs, rhs) = if tri == [-1, 0, 1] {
         (cand_a, cand_b)
     } else if tri == [1, 0, -1] {
