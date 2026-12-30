@@ -8,8 +8,8 @@ use super::{HelperId, Lower, int_bits};
 use crate::CodegenError;
 use crate::abi::Part;
 use crate::enc::{
-    A64Inst, AddSubOp, AddrMode, AtomicOp, CcmpRhs, Cond, CondCmpOp, Extend, FpMemSize, FpSize,
-    Gpr, LdStOp, MemSize, RegExtend, Shift, Size,
+    A64Inst, AddSubOp, AddrMode, AtomicOp, CcmpRhs, Cond, CondCmpOp, DataProc3Op, Extend,
+    FpMemSize, FpSize, Gpr, LdStOp, MemSize, RegExtend, Shift, Size,
 };
 use crate::regs::px;
 use crate::vcode::{MBase, MKind, MemOp, OpList, def_fixed, use_fixed};
@@ -817,6 +817,19 @@ impl Lower<'_> {
                     rm: o.ug(rn_vreg),
                     shift: Shift::Lsl,
                     amount: k,
+                });
+            } else if !self.is_o0
+                && rb != ro
+                && self.use_count(off) == 1
+                && let Some((m1, m2)) = self.try_take_last_mul64(off, ro)
+            {
+                self.real(|o| A64Inst::DataProc3 {
+                    op: DataProc3Op::Madd,
+                    size: Size::X,
+                    rd: o.dg(d),
+                    rn: o.ug(m1),
+                    rm: o.ug(m2),
+                    ra: o.ug(rb),
                 });
             } else {
                 self.real(|o| A64Inst::add_reg(AddSubOp::Add, Size::X, o.dg(d), o.ug(rb), o.ug(ro)));
