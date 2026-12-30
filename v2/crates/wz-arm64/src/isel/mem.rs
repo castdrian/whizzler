@@ -8,8 +8,8 @@ use super::{HelperId, Lower, int_bits};
 use crate::CodegenError;
 use crate::abi::Part;
 use crate::enc::{
-    A64Inst, AddSubOp, AddrMode, AtomicOp, CcmpRhs, Cond, CondCmpOp, Extend, FpMemSize, FpSize,
-    Gpr, LdStOp, MemSize, RegExtend, Shift, Size,
+    A64Inst, AddSubOp, AddrMode, AtomicOp, CcmpRhs, Cond, CondCmpOp, DataProc3Op, Extend,
+    FpMemSize, FpSize, Gpr, LdStOp, MemSize, RegExtend, Shift, Size,
 };
 use crate::regs::px;
 use crate::vcode::{MBase, MKind, MemOp, OpList, def_fixed, use_fixed};
@@ -62,6 +62,12 @@ pub(crate) fn mem_size(bits: u8) -> MemSize {
     }
 }
 
+/// Whether every access width reaches displacement `off` without a separate address computation:
+/// scaled unsigned offsets go up, `ldur`/`stur` offsets go down.
+fn fits_one_access(off: i64) -> bool {
+    (-256..4096).contains(&off)
+}
+
 impl Lower<'_> {
     /// Folds `AddrOfSlot` / constant `PtrOffset` chains into an address.
     pub(crate) fn addr_of(&mut self, p: ValueId) -> Result<Addr, CodegenError> {
@@ -96,7 +102,7 @@ impl Lower<'_> {
                     let parent = ValueId::new(ops[0]);
                     if (cur != p || self.use_count(cur) > 1)
                         && (0..4096).contains(&off)
-                        && !(0..4096).contains(&n)
+                        && !fits_one_access(n)
                         && self.def_inst(parent).is_none_or(|d| d.op != Opcode::AddrOfSlot)
                     {
                         break;
@@ -138,7 +144,7 @@ impl Lower<'_> {
                     let parent = ValueId::new(ops[0]);
                     if (cur != p || self.use_count(cur) > 1)
                         && (0..4096).contains(&off)
-                        && !(0..4096).contains(&n)
+                        && !fits_one_access(n)
                         && self.def_inst(parent).is_none_or(|d| d.op != Opcode::AddrOfSlot)
                     {
                         break;
@@ -776,6 +782,10 @@ impl Lower<'_> {
             }
         } else if let Some((idx, k, _)) = self.match_ptr_offset_shift(self.cur_ir(), off) {
             let ridx = self.reg(idx)?;
+            if let Some(stepped) = self.step_back(rb, idx, ridx, k) {
+                self.set1(res, stepped);
+                return Ok(());
+            }
             self.real(|o| A64Inst::AddSubShifted {
                 op: AddSubOp::Add,
                 size: Size::X,
@@ -798,6 +808,9 @@ impl Lower<'_> {
                     extend: Extend::Sxtw,
                     amount: 0,
                 });
+            } else if let Some(stepped) = self.step_back(rb, off, ro, 0) {
+                self.set1(res, stepped);
+                return Ok(());
             } else if !self.is_o0
                 && rb != ro
                 && self.use_count(off) == 1
@@ -811,6 +824,19 @@ impl Lower<'_> {
                     rm: o.ug(rn_vreg),
                     shift: Shift::Lsl,
                     amount: k,
+                });
+            } else if !self.is_o0
+                && rb != ro
+                && self.use_count(off) == 1
+                && let Some((m1, m2)) = self.try_take_last_mul64(off, ro)
+            {
+                self.real(|o| A64Inst::DataProc3 {
+                    op: DataProc3Op::Madd,
+                    size: Size::X,
+                    rd: o.dg(d),
+                    rn: o.ug(m1),
+                    rm: o.ug(m2),
+                    ra: o.ug(rb),
                 });
             } else {
                 self.real(|o| A64Inst::add_reg(AddSubOp::Add, Size::X, o.dg(d), o.ug(rb), o.ug(ro)));
@@ -1144,7 +1170,7 @@ impl Lower<'_> {
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let copy_max = if opt_speed {
             if !is_cold && const_byte == Some(0) {
-                if in_loop { INLINE_MEMSET_ZERO_MAX_OPT } else { INLINE_MEMSET_MAX_OPT }
+                INLINE_MEMSET_ZERO_MAX_OPT
             } else if in_loop {
                 INLINE_MEMSET_MAX_OPT
             } else {
@@ -1385,14 +1411,17 @@ impl Lower<'_> {
         let rsz = if bits == 64 { Size::X } else { Size::W };
         let old = self.new_g();
         if !self.features.lse || op == AtomicRmwOp::Nand {
-            let v = self.reg(val)?;
+            let step = self.atomic_step(op, val, bits.into());
             let mut o = OpList::default();
             o.raw(Operand::EarlyClobber(old, Constraint::AnyReg));
             o.raw(Operand::Use(p, Constraint::AnyReg));
-            o.raw(Operand::Use(v, Constraint::AnyReg));
+            if step.is_none() {
+                o.raw(Operand::Use(self.reg(val)?, Constraint::AnyReg));
+            }
             self.emit(
                 MKind::AtomicRmwLlsc {
                     op,
+                    step,
                     size,
                     acquire,
                     release,

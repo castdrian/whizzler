@@ -8,7 +8,9 @@ use wz_ir::{BlockId, InstFlags, Opcode, TypeId, ValueId};
 use wz_regalloc::{Constraint, Operand, VReg};
 
 use super::Lower;
-use crate::enc::{A64Inst, AddSubOp, BitfieldOp, CarryOp, Cond, Gpr, LdStOp, LogicImmOp, Shift, Size};
+use crate::enc::{
+    A64Inst, AddSubOp, BitfieldOp, CarryOp, Cond, DataProc3Op, Gpr, LdStOp, LogicImmOp, Shift, Size,
+};
 use crate::vcode::MKind;
 use crate::CodegenError;
 
@@ -248,6 +250,45 @@ impl<'a> Lower<'a> {
         self.fused[off.index()] = true;
         self.vals[off.index()] = super::ValState::Unset;
         Some((rn_vreg, k))
+    }
+
+    /// Like [`Self::try_take_last_lsl64`] for a 64-bit `mul ro, rn, rm`, so `PtrOffset` can
+    /// become `madd rd, rn, rm, base`.
+    pub(crate) fn try_take_last_mul64(&mut self, off: ValueId, ro: VReg) -> Option<(VReg, VReg)> {
+        let meta = self.f.values.get(off.index())?;
+        if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) || meta.def == u32::MAX {
+            return None;
+        }
+        let block_start = self.vc.blocks[self.cur as usize].start as usize;
+        if self.vc.insts.len() <= block_start {
+            return None;
+        }
+        let last = self.vc.insts.last()?;
+        let s0 = last.ops_start as usize;
+        let MKind::Real(A64Inst::DataProc3 { op: DataProc3Op::Madd, size: Size::X, ra, .. }) =
+            last.kind
+        else {
+            return None;
+        };
+        if last.ir_inst != Some(meta.def) || !ra.is_zr() || s0 + 3 != self.vc.ops.len() {
+            return None;
+        }
+        let [
+            Operand::Def(def, Constraint::AnyReg),
+            Operand::Use(rn, Constraint::AnyReg),
+            Operand::Use(rm, Constraint::AnyReg),
+        ] = self.vc.ops[s0..]
+        else {
+            return None;
+        };
+        if def != ro {
+            return None;
+        }
+        self.vc.insts.pop();
+        self.vc.ops.truncate(s0);
+        self.fused[off.index()] = true;
+        self.vals[off.index()] = super::ValState::Unset;
+        Some((rn, rm))
     }
 
     /// If `v` is a `ConstVec` or `VecSplat(const)` whose 16-byte chunk(s) were hoisted into
@@ -619,6 +660,44 @@ mod tests {
 
         // Full compilation + regalloc verification must succeed cleanly.
         compile_module(&m, &ctx).expect("module must compile and verify regalloc");
+    }
+
+    #[test]
+    fn an_element_address_multiplies_and_adds_in_one_instruction() {
+        let mut mb = wz_ir::ModuleBuilder::new(arm64_target());
+        let fid = mb.declare_function(
+            "element",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::PTR],
+            CallingConv::C,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let (base, index) = (b.param(0), b.param(1));
+            let size = b.const_int(TypeId::I64, 56);
+            let offset = b.mul(index, size);
+            let element = b.ptr_offset(base, offset);
+            b.ret(&[element]);
+            b.finish();
+        }
+        let m = mb.finish();
+        let func_syms = [crate::enc::SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let code = compile_module(&m, &ctx).unwrap();
+        assert_eq!(code.functions[0].bytes.len(), 12, "expected mov, madd and ret");
     }
 
     #[test]
