@@ -3,7 +3,7 @@
 //! A capacity never has its sign bit set, so such an enum stores the number of a variant without
 //! data as `sign bit + number`. Reading the variant gives `select(x <s 0, x - sign, other)`, and
 //! asking which one it is needs no select: a capacity minus the sign bit is larger than any number.
-use wz_ir::{BlockId, Function, ICmpPred, Inst, InstId, Opcode, ValueFlags, ValueId};
+use wz_ir::{BlockId, Function, ICmpPred, Inst, InstFlags, InstId, Opcode, ValueFlags, ValueId};
 
 use super::util::{const_int_of, mask_bits};
 
@@ -15,7 +15,7 @@ struct Variant {
     /// The comparison `x <s 0`, or its opposite when `is_other` is set.
     condition: ValueId,
     is_other: bool,
-    /// `x - sign`.
+    /// `x - sign`, which wraps for the variant with data.
     number: ValueId,
     /// The variant with data.
     other: u128,
@@ -61,6 +61,7 @@ fn variant(func: &Function, value: ValueId) -> Option<Variant> {
     let offset = defining(func, number)?;
     let [from, by, _] = operands(func, offset);
     let moves_sign = matches!(offset.op, Opcode::Add | Opcode::Sub | Opcode::Xor)
+        && offset.flags == InstFlags::NONE
         && from == tag
         && constant(func, by, bits) == Some(sign);
     let other = constant(func, other, bits).filter(|&other| other < sign)?;
@@ -171,7 +172,9 @@ fn starts_with_phi(func: &Function, block: BlockId) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use wz_ir::{InstFlags, ModuleBuilder, TypeId, ValueRange};
+    use wz_ir::{
+        FuncId, InterpConfig, InterpValue, Interpreter, Module, ModuleBuilder, TypeId, ValueRange, parse_module,
+    };
     use wz_target::{CallingConv, OptLevel, TargetSpec};
 
     use crate::passes::{CfgSimplifyPass, InstCombinePass};
@@ -213,6 +216,53 @@ mod tests {
             .flat_map(|b| func.block_insts(BlockId::from_usize(b)))
             .map(|inst| func.insts[inst.index()].op)
             .collect()
+    }
+
+    #[test]
+    fn a_number_that_must_not_wrap_is_only_read_as_a_number() {
+        let compare = "  %three: i64 = const.i64 3
+  %small: i1 = icmp.ult %v, %three
+  %r: i64 = zext %small
+  ret %r";
+        let switch = "  switch %v, default bb3 [0 -> bb1, 1 -> bb2]
+bb1:
+  ret %zero
+bb2:
+  ret %five
+bb3:
+  ret %x";
+        for offset in ["sub.nuw", "sub.nsw", "add.nsw"] {
+            for tail in [compare, switch] {
+                let source = format!(
+                    "target = \"aarch64-apple-darwin\"
+func @f(%x: i64) -> i64 {{
+bb0:
+  %sign: i64 = const.i64 0x8000000000000000
+  %zero: i64 = const.i64 0
+  %five: i64 = const.i64 5
+  %is_number: i1 = icmp.slt %x, %zero
+  %n: i64 = {offset} %x, %sign
+  %v: i64 = select %is_number, %n, %five
+{tail}
+}}"
+                );
+                let original = parse_module(&source).unwrap();
+                let mut module = original.clone();
+                let config = OptPipelineConfig::for_level(OptLevel::Aggressive, module.target);
+                let mut pipe = OptPipeline::empty(config);
+                pipe.add_function_pass(InstCombinePass);
+                pipe.add_function_pass(CfgSimplifyPass);
+                pipe.run_module(&mut module, None).unwrap();
+                for x in [0, 7, u128::from(u64::MAX >> 1)] {
+                    let result = |module: &Module| {
+                        let mut run = Interpreter::new(module, InterpConfig::default());
+                        run.run(FuncId::new(0), &[InterpValue::int(x, 64)]).map(|end| end.status)
+                    };
+                    let (before, after) = (result(&original), result(&module));
+                    assert_eq!(format!("{before:?}"), format!("{after:?}"), "{x} {source}");
+                }
+            }
+        }
     }
 
     fn question(pred: ICmpPred, to: u128) -> Vec<Opcode> {
