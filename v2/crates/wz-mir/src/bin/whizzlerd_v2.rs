@@ -1499,6 +1499,7 @@ fn delta_fallback_never_hits_unpruned(reason: Option<&DeltaFallbackReason>) -> b
         Some(
             DeltaFallbackReason::SignatureChanged(_)
                 | DeltaFallbackReason::LayoutChanged(_)
+                | DeltaFallbackReason::NewMonoItem(_)
                 | DeltaFallbackReason::NoDirtyFunctions
                 | DeltaFallbackReason::BaselineUnavailable(_)
                 | DeltaFallbackReason::BaseBinaryMissing
@@ -5709,6 +5710,7 @@ mod tests {
         let permanent = [
             DeltaFallbackReason::SignatureChanged("fn foo".into()),
             DeltaFallbackReason::LayoutChanged("struct Bar".into()),
+            DeltaFallbackReason::NewMonoItem("fn added".into()),
             DeltaFallbackReason::NoDirtyFunctions,
             DeltaFallbackReason::BaselineUnavailable("missing".into()),
             DeltaFallbackReason::BaseBinaryMissing,
@@ -5727,7 +5729,6 @@ mod tests {
         );
 
         let retryable = [
-            DeltaFallbackReason::NewMonoItem("fn added".into()),
             DeltaFallbackReason::InlineFanoutExceeded("too many callers".into()),
             DeltaFallbackReason::SymbolNotPatchable(
                 rustc_codegen_whizzler_v2::delta_compile::SymbolVerifyReport {
