@@ -480,3 +480,17 @@ fn an_elf_archive_of_link_metadata_alone_is_written_empty() {
     assert!(written("aarch64-apple-darwin", "mac", &[metadata]).len() > 8);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_std_allocator_is_a_root_only_when_the_shims_call_it() {
+    let mut roots = HashSet::new();
+    add_standard_runtime_roots(&mut roots);
+    roots.insert("_RNvCs1_7___rustc13___rdl_dealloc".to_owned());
+    let mut custom = roots.clone();
+    retain_linked_std_allocator(&mut custom, &[]);
+    assert!(!custom.iter().any(|root| root.ends_with("__rdl_dealloc")));
+    assert!(custom.contains("__rdl_oom") && custom.contains("__rust_dealloc"));
+    retain_linked_std_allocator(&mut roots, &["__RNvCs1_7___rustc13___rdl_dealloc".to_owned()]);
+    assert!(roots.contains("_RNvCs1_7___rustc13___rdl_dealloc"));
+    assert!(!roots.contains("__rdl_alloc"));
+}
