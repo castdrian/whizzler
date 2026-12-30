@@ -936,6 +936,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
             allow_elide_noreturn_brk,
             e.noreturn_syms,
         );
+        if format != ObjectFormat::Coff && emit_edges::relink_jumps(&mut e, &skip_block, func_is_cold) {
+            e.a.peephole_branch_folding_with_noreturn(allow_b_to_ret, allow_elide_noreturn_brk, e.noreturn_syms);
+        }
         e.a.peephole_misc_cleanup();
         e.a.peephole_size_and_bool_cleanup();
         e.a.peephole_extra();
@@ -970,7 +973,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         .and_then(|l| asm.label_offset(l))
         .unwrap_or(0);
 
-    let invoke_sites: Vec<ResolvedInvokeSite> = pending_invokes
+    let mut invoke_sites: Vec<ResolvedInvokeSite> = pending_invokes
         .into_iter()
         .map(|(start_lbl, end_lbl, unwind_ir, unwind_m)| {
             let start = asm.label_offset(start_lbl).unwrap_or(0);
@@ -985,6 +988,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         })
         .filter(|site| site.length > 0)
         .collect();
+    invoke_sites.sort_unstable_by_key(|site| site.start);
 
     let mut non_invoke_call_offsets: Vec<u32> = non_invoke_call_labels
         .into_iter()

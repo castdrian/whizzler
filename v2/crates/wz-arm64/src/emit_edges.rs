@@ -1,13 +1,24 @@
 //! Cache state on single-predecessor forward edges.
 use super::Emitter;
+use crate::enc::asm::Label;
 use crate::enc::asm::tail_merge::{Heat, Limits};
 
-pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold: bool) {
+pub(super) fn relink_jumps(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold: bool) -> bool {
+    if e.layout.shrink_wrap.is_some() {
+        return false;
+    }
+    let Some((blocks, limits)) = shareable(e, skip_block, func_is_cold) else {
+        return false;
+    };
+    e.a.relink_jumps(&blocks, &limits)
+}
+
+fn shareable(e: &Emitter<'_>, skip_block: &[bool], func_is_cold: bool) -> Option<(Vec<(Label, Heat)>, Limits)> {
     if !e.seh_invoke_labels.is_empty() || e.has_inline_asm || e.vc.record_block_offsets {
-        return;
+        return None;
     }
     let wrap = e.layout.shrink_wrap.as_ref();
-    let blocks: Vec<_> = skip_block
+    let blocks: Vec<(Label, Heat)> = skip_block
         .iter()
         .enumerate()
         .filter(|&(_, &skipped)| !skipped)
@@ -31,6 +42,13 @@ pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold
         frame_exits: e.region_exits.iter().map(|exit| exit.1.first()).collect(),
         epilogues: e.slow_epilog_spans.iter().map(|span| span.first()).collect(),
         dead_ends: e.dead_ends.clone(),
+    };
+    Some((blocks, limits))
+}
+
+pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold: bool) {
+    let Some((blocks, limits)) = shareable(e, skip_block, func_is_cold) else {
+        return;
     };
     if let Some(&(entry, _)) = blocks.first() {
         let gone = e.a.merge_tails(&blocks, entry, &limits, e.noreturn_syms);

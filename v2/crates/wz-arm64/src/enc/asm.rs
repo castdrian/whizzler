@@ -310,6 +310,7 @@ impl AsmScratch {
 mod rotate;
 mod repeat_test;
 pub(crate) mod tail_merge;
+pub(crate) mod relink;
 /// Per-function AArch64 assembler.
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {

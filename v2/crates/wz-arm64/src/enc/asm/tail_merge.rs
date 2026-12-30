@@ -71,7 +71,7 @@ impl Tail {
 
 #[derive(Default)]
 struct Plan {
-    knobs: [usize; 6],
+    knobs: [usize; 8],
     dropped: Vec<usize>,
     jump_at: Vec<(usize, usize)>,
 }
@@ -217,7 +217,7 @@ impl Assembler {
         positions
     }
 
-    fn referenced_labels(&self) -> Vec<bool> {
+    pub(super) fn referenced_labels(&self) -> Vec<bool> {
         let mut referenced = vec![false; self.labels as usize];
         for item in &self.items {
             match item {
@@ -401,7 +401,7 @@ fn can_start_tail(key: Key) -> bool {
     }
 }
 
-fn is_call(item: &Item) -> bool {
+pub(super) fn is_call(item: &Item) -> bool {
     match *item {
         Item::Reloc { kind: RelocKind::Call26, .. }
         | Item::Branch { kind: BranchKind::Bl, .. } => true,
@@ -421,7 +421,7 @@ fn is_noreturn_call<S: BuildHasher>(
     )
 }
 
-fn ends_block(item: &Item) -> bool {
+pub(super) fn ends_block(item: &Item) -> bool {
     match *item {
         Item::Word(w) => w == RET_WORD || is_register_jump(w),
         Item::Branch {
@@ -440,7 +440,7 @@ fn is_register_jump(w: u32) -> bool {
     w & 0xFFFF_FC1F == 0xD61F_0000
 }
 
-fn is_position_dependent(w: u32) -> bool {
+pub(super) fn is_position_dependent(w: u32) -> bool {
     w & 0x1F00_0000 == 0x1000_0000
         || w & 0x3B00_0000 == 0x1800_0000
         || w & 0x7C00_0000 == 0x1400_0000
@@ -487,8 +487,8 @@ fn ends_as(tail: &Tail) -> usize {
     }
 }
 
-fn knobs() -> [usize; 6] {
-    let mut k = [usize::MAX; 6];
+fn knobs() -> [usize; 8] {
+    let mut k = [usize::MAX; 8];
     if let Ok(text) = std::fs::read_to_string("/private/tmp/claude-501/s/717881084934/scratchpad/tail.knobs") {
         for (slot, word) in k.iter_mut().zip(text.split_whitespace()) {
             *slot = word.parse().ok().filter(|&n| n > 0).unwrap_or(usize::MAX);
