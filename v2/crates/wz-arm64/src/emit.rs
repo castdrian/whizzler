@@ -526,8 +526,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 seen_lp.insert(sig, b);
             }
         }
-        if layout.shrink_wrap.is_none() && !l.has_inline_asm && !l.vcode.record_block_offsets {
-            l.vcode.skip_unreachable_returns(&mut skip_block, &mut resolved_target);
+        let unwinds_by_call = format != ObjectFormat::Coff;
+        if (unwinds_by_call || layout.shrink_wrap.is_none()) && !l.has_inline_asm && !l.vcode.record_block_offsets {
+            l.vcode.skip_unreachable_returns(unwinds_by_call, &mut skip_block, &mut resolved_target);
         }
     }
 
@@ -920,7 +921,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         let allow_b_to_ret = format != ObjectFormat::Coff
             && e.layout.shrink_wrap.is_none()
             && !e.has_inline_asm;
-        let allow_elide_noreturn_brk = e.layout.shrink_wrap.is_none();
+        let allow_elide_noreturn_brk = e.layout.shrink_wrap.is_none() || format != ObjectFormat::Coff;
         e.a.peephole_branch_folding_with_noreturn(
             allow_b_to_ret,
             allow_elide_noreturn_brk,
@@ -2705,7 +2706,9 @@ impl Emitter<'_> {
                 } else {
                     self.invoke_sites.push((start_lbl, end_lbl, *unwind_ir, *unwind));
                 }
-                self.jump(b, *normal);
+                if self.format == ObjectFormat::Coff || !self.can_dedup_trap() || b >= self.last_code_block || !self.vc.is_dead_return(*normal) {
+                    self.jump(b, *normal);
+                }
             }
             MKind::Ret => self.epilogue(b),
             MKind::Jump { target } => {
@@ -2848,7 +2851,7 @@ impl Emitter<'_> {
                 if self.is_naked {
                     // Naked functions emit only their `naked_asm!` body (no trailing `brk`).
                 } else if self.can_dedup_trap()
-                    && self.layout.shrink_wrap.is_none()
+                    && (self.layout.shrink_wrap.is_none() || self.format != ObjectFormat::Coff)
                     && prev_was_call
                     && b < self.last_code_block
                 {
@@ -7861,17 +7864,15 @@ mod tests {
             force_fp: false,
             is_naked: false,
         };
-        let layout = FrameLayout {
-            os: Os::MacOs,
-            ..FrameLayout::default()
-        };
-        let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, false, 0, OptLevel::Default).unwrap();
-        let ws: Vec<u32> = em.asm.code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        let brk1 = encode(&A64Inst::Brk { imm: 1 });
-        // Expect prologue (2 insts) + b0(bl) + b1(bl; brk) + b2(collapsed) + b3(bl; brk) = 7 insts, 2 brks.
-        assert_eq!(ws.iter().filter(|&&w| w == brk1).count(), 2, "expected 2 brk #1 total: {ws:#x?}");
-        assert_eq!(ws.last().copied(), Some(brk1), "trailing call; unreachable must keep brk #1");
-        assert!(!ws.windows(2).any(|w| w == [brk1, brk1]), "no consecutive brk; brk allowed");
+        for shrink_wrap in [None, Some(crate::frame::ShrinkWrapPlan { slow_bb: 0, framed: vec![true; 4], head_teardowns: vec![], tail_teardowns: vec![] })] {
+            let layout = FrameLayout { os: Os::MacOs, shrink_wrap, ..FrameLayout::default() };
+            let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, false, 0, OptLevel::Default).unwrap();
+            let ws: Vec<u32> = em.asm.code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            let brk1 = encode(&A64Inst::Brk { imm: 1 });
+            assert_eq!(ws.iter().filter(|&&w| w == brk1).count(), 2, "expected 2 brk #1 total: {ws:#x?}");
+            assert_eq!(ws.last().copied(), Some(brk1), "trailing call; unreachable must keep brk #1");
+            assert!(!ws.windows(2).any(|w| w == [brk1, brk1]), "no consecutive brk; brk allowed");
+        }
     }
 
     #[test]

@@ -15,11 +15,14 @@ struct Callees {
     hook: FuncId,
     leaf: FuncId,
     next: FuncId,
+    stop: FuncId,
 }
 
-/// A handler `fn(ptr, ptr, i64) -> i64` with three callees: `hook(ptr)`, which preserves the
-/// handler's argument registers, `leaf(i64) -> i64`, which clobbers everything, and `next`,
-/// which the handler may tail call.
+const STOP: SymRef = SymRef(3);
+
+/// A handler `fn(ptr, ptr, i64) -> i64` with four callees: `hook(ptr)`, which preserves the
+/// handler's argument registers, `leaf(i64) -> i64`, which clobbers everything, `next`,
+/// which the handler may tail call, and `stop`, which never returns.
 fn compile_handler(
     triple: &str,
     opt: OptLevel,
@@ -45,16 +48,17 @@ fn compile_handler_as(
             Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::PreserveNone),
         ),
         next: m.declare_extern_func("next", handler(cc)),
+        stop: m.declare_extern_func("stop", Signature::new(vec![], vec![], CallingConv::C)),
     };
     let id = m.define_function("handler", handler(cc), None);
     let mut fb = FunctionBuilder::new(m.defined_func_mut(id).unwrap());
     build(&mut fb, &callees);
     m.defined_func_mut(id).unwrap().meta.cold = is_cold;
     let ctx = ModuleCtx {
-        func_syms: &[SymRef(0), SymRef(1), SymRef(2), SymRef(3)],
+        func_syms: &[SymRef(0), SymRef(1), SymRef(2), STOP, SymRef(4)],
         data_syms: &[],
         extern_data: &[],
-        first_free_sym: 4,
+        first_free_sym: 5,
         pic: true,
         emit_debug: false,
         verify_regalloc: true,
@@ -127,6 +131,9 @@ impl Code {
             f.bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         let mut frames: Vec<Option<Frame>> = vec![None; words.len()];
         let mut work = vec![(0usize, NO_FRAME)];
+        let stops = |pc: usize| {
+            f.relocs.iter().any(|r| r.offset as usize == pc * 4 && r.symbol.0 == STOP.0)
+        };
         while let Some((pc, frame)) = work.pop() {
             if let Some(known) = frames[pc] {
                 assert_eq!(known, frame, "paths disagree at {pc}: {words:x?}");
@@ -148,6 +155,8 @@ impl Code {
             } else if leaves {
                 assert_eq!(frame, NO_FRAME, "exit at {pc} with a frame: {words:x?}");
             } else if w & 0xffe0_001f == 0xd420_0000 {
+            } else if stops(pc) {
+                step(w, frame, pc);
             } else if w & 0xfc00_0000 == 0x1400_0000 {
                 work.push((target(26, 0), frame));
             } else {
@@ -791,6 +800,7 @@ fn random_handler(rng: &mut Rng, fb: &mut FunctionBuilder<'_>, callees: &Callees
                 fb.switch(v, default, cases);
             }
             _ => {
+                fb.call(callees.stop, &[], TypeId::VOID, None, None);
                 fb.unreachable();
             }
         }
