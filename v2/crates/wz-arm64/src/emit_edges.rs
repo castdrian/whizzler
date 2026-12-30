@@ -35,7 +35,7 @@ fn shareable(e: &Emitter<'_>, skip_block: &[bool], func_is_cold: bool) -> Option
         })
         .collect();
     let limits = Limits {
-        unwinds: e.invoke_sites.iter().map(|site| (site.0, site.1, site.2.0)).collect(),
+        unwinds: e.invoke_sites.iter().map(|site| (site.0, site.1, e.labels[site.3 as usize].index())).collect(),
         frame_exits: e.region_exits.iter().map(|exit| exit.1.first()).collect(),
         epilogues: e.slow_epilog_spans.iter().map(|span| span.first()).collect(),
         dead_ends: e.dead_ends.clone(),

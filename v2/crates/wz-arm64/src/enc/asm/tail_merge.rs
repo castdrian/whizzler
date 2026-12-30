@@ -44,7 +44,8 @@ pub enum Heat {
 /// Labels that limit what blocks may share.
 #[derive(Default)]
 pub struct Limits {
-    /// Bound around calls with an unwind entry, and which entry. Only equal ones are shared.
+    /// Bound around calls with an unwind entry, and the label of the code that the unwinder enters.
+    /// Only equal ones are shared.
     pub unwinds: Vec<(Label, Label, u32)>,
     /// Where a block takes the frame down without returning: nothing after it is shared.
     pub frame_exits: Vec<Label>,

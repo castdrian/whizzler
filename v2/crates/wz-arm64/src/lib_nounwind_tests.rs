@@ -169,3 +169,54 @@ fn diverging_invoke_keeps_its_landing_pad_and_explicit_traps() {
         assert_eq!(has_trap, i == 1, "only explicit traps need a brk before the landing pad");
     }
 }
+
+#[test]
+fn equal_calls_with_other_values_for_their_cleanup_stay_apart() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    for (second, calls) in [(2, 2), (1, 1)] {
+        let mut m = Module::new(target);
+        let sig = |params| Signature::new(params, vec![], CallingConv::C);
+        let pers = m.declare_extern_func("rust_eh_personality", sig(vec![]));
+        let panics = m.declare_extern_func("may_panic", sig(vec![TypeId::I64]));
+        let clean_up = m.declare_extern_func("clean_up", sig(vec![TypeId::I64]));
+        let mut meta = FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let fid = m.define_function("two_panics", sig(vec![TypeId::I1]), Some(meta));
+        let func = m.defined_func_mut(fid).unwrap();
+        let flag = func.params[0];
+        let mut fb = FunctionBuilder::new(func);
+        let [entry, first, other, dead, pad] = std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let held = [1, second].map(|value| fb.const_int(TypeId::I64, value));
+        fb.branch(flag, first, other);
+        for block in [first, other] {
+            fb.switch_to_block(block);
+            let code = fb.const_int(TypeId::I64, 8);
+            fb.invoke(panics, &[code], TypeId::VOID, dead, pad, None, None);
+        }
+        fb.switch_to_block(dead);
+        fb.unreachable();
+        fb.switch_to_block(pad);
+        let (_, held) = fb.phi(TypeId::I64, &[(first, held[0]), (other, held[1])]);
+        fb.landingpad(TypeId::pair(TypeId::PTR, TypeId::I32).unwrap(), pers, true, Vec::new());
+        fb.call(clean_up, &[held], TypeId::VOID, None, None);
+        fb.ret(&[]);
+        let syms: Vec<_> = (0..m.func_index.len() as u32).map(SymRef).collect();
+        let ctx = ModuleCtx {
+            func_syms: &syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module_with_opt(&m, &ctx, OptLevel::Aggressive).unwrap();
+        let panics = syms[panics.index()].0;
+        let relocs = &compiled.functions[0].relocs;
+        assert_eq!(relocs.iter().filter(|reloc| reloc.symbol.0 == panics).count(), calls);
+    }
+}
