@@ -1312,7 +1312,7 @@ pub fn emit_partitions_parallel(
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
 
-        // Unified post-late FatLTO merge (Mach-O/ELF/COFF BigObj, `Fat` + `cgu=1`, `<= 40_000` funcs):
+        // Unified post-late FatLTO merge (Mach-O/ELF/COFF BigObj, `Fat` + `cgu=1`):
         // collapse all parallel post-late partitions into one whole-program module so one
         // global `BisimulationIcfPass`, cold-tail outliner, and `wz-obj` rodata/ICF pass
         // cover the entire binary while saturating all leased threads.
