@@ -110,3 +110,37 @@ fn a_call_can_use_every_argument_register() {
         with_ctx(&module, |ctx| compile_module(&module, ctx)).unwrap();
     }
 }
+
+#[test]
+fn a_slot_address_is_computed_for_each_call_that_takes_it() {
+    let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+    let callee = mb.declare_extern("callee", Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust));
+    let caller = mb.declare_function("caller", vec![], vec![], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(caller);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let slot = fb.create_slot(64, 8);
+        let address = fb.addr_of_slot(slot);
+        for _ in 0..3 {
+            fb.call(callee, &[address], TypeId::VOID, None, None);
+        }
+        fb.ret(&[]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    let lowered = with_ctx(&module, |ctx| {
+        lower_function(&ModuleInfo::new(&module, ctx), &module.functions[0]).unwrap()
+    });
+    let vcode = &lowered.vcode;
+    let used = |n: usize| match vcode.inst_ops(n).first() {
+        Some(&Operand::Use(v, _)) => v,
+        _ => panic!("the call takes an address"),
+    };
+    let calls: Vec<_> = (0..vcode.insts.len())
+        .filter(|&i| matches!(vcode.insts[i].kind, MKind::Call { .. }))
+        .map(used)
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0] != calls[1] && calls[1] != calls[2]);
+}
