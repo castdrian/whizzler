@@ -220,3 +220,59 @@ fn equal_calls_with_other_values_for_their_cleanup_stay_apart() {
         assert_eq!(relocs.iter().filter(|reloc| reloc.symbol.0 == panics).count(), calls);
     }
 }
+
+#[test]
+fn a_call_that_returns_before_a_shared_panic_is_not_outlined_as_the_last_one() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut m = Module::new(target);
+    let sig = |params| Signature::new(params, vec![], CallingConv::C);
+    let panics = m.declare_extern_func("panics", sig(vec![TypeId::I64, TypeId::I64]));
+    let returns = m.declare_extern_func("returns", sig(vec![TypeId::I64, TypeId::I64]));
+    for at in 0..12 {
+        let meta = FunctionMeta::new(target.features);
+        let fid = m.define_function(format!("user_{at}"), sig(vec![TypeId::I64, TypeId::I64]), Some(meta));
+        let func = m.defined_func_mut(fid).unwrap();
+        let params = [func.params[0], func.params[1]];
+        let mut fb = FunctionBuilder::new(func);
+        let [entry, checked, done, short, long] = std::array::from_fn(|_| fb.create_block());
+        let call = |fb: &mut FunctionBuilder<'_>, callee, args: [u128; 2]| {
+            let args = args.map(|value| fb.const_int(TypeId::I64, value));
+            fb.call(callee, &args, TypeId::VOID, None, None);
+        };
+        fb.switch_to_block(entry);
+        let limits = [100 + at, 200 + at].map(|value| fb.const_int(TypeId::I64, value));
+        let is_bad = fb.icmp(wz_ir::ICmpPred::Ugt, params[0], limits[0]);
+        fb.branch(is_bad, long, checked);
+        fb.switch_to_block(checked);
+        let is_worse = fb.icmp(wz_ir::ICmpPred::Ugt, params[1], limits[1]);
+        fb.branch(is_worse, short, done);
+        fb.switch_to_block(done);
+        fb.ret(&[]);
+        fb.switch_to_block(short);
+        call(&mut fb, panics, [77, 78]);
+        fb.unreachable();
+        fb.switch_to_block(long);
+        call(&mut fb, returns, [5, 3]);
+        call(&mut fb, panics, [77, 78]);
+        fb.unreachable();
+    }
+    let syms: Vec<_> = (0..m.func_index.len() as u32).map(SymRef).collect();
+    let ctx = ModuleCtx {
+        func_syms: &syms,
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: syms.len() as u32,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        force_dwarf_unwind: false,
+        patchable_min_prefix: 0,
+        outline_size_opt: false,
+    };
+    let compiled = compile_module_with_opt(&m, &ctx, OptLevel::Aggressive).unwrap();
+    let returns = syms[returns.index()].0;
+    assert!(!compiled.outlined_functions.is_empty());
+    for f in &compiled.outlined_functions {
+        assert!(f.relocs.iter().all(|reloc| reloc.symbol.0 != returns));
+    }
+}

@@ -105,6 +105,25 @@ impl Assembler {
         gone
     }
 
+    /// Drops the labels in `labels` whose call was replaced with a jump to another one.
+    pub fn retain_after_calls(&self, labels: &mut Vec<Label>) {
+        if labels.is_empty() {
+            return;
+        }
+        let mut after_calls: FxHashSet<Label> = FxHashSet::default();
+        let mut follows_call = false;
+        for item in &self.items {
+            match item {
+                Item::Bind(label) if follows_call => {
+                    after_calls.insert(*label);
+                }
+                Item::Bind(_) => {}
+                _ => follows_call = is_call(item),
+            }
+        }
+        labels.retain(|label| after_calls.contains(label));
+    }
+
     /// The epilogues that `plan` replaces with a jump to another one.
     fn unshared_epilogues(&self, plan: &Plan, limits: &Limits) -> Vec<Label> {
         let gone: FxHashSet<usize> = plan

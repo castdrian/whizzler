@@ -51,6 +51,7 @@ pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold
     if let Some(&(entry, _)) = blocks.first() {
         let gone = e.a.merge_tails(&blocks, entry, &limits, e.noreturn_syms);
         e.slow_epilog_spans.retain(|span| !gone.contains(&span.first()));
+        e.a.retain_after_calls(&mut e.dead_ends);
     }
 }
 
