@@ -60,6 +60,7 @@ impl FreshSlots {
         from: BaseObj,
         of: BaseObj,
     ) -> bool {
+        if crate::skips("fresh-slots") { return false; }
         let (BaseObj::Value(pointer), BaseObj::Slot(slot)) = (from, of) else {
             return false;
         };

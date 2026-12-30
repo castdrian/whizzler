@@ -9,6 +9,7 @@ use crate::analysis::Tier;
 /// All blocks of a cold function are cold, but such a function still runs, and a call it makes on
 /// every run costs it a frame. Its other calls stay calls.
 pub(super) fn is_on_main_path(func: &Function, bb: BlockId, tier: Option<Tier>) -> bool {
+    if crate::skips("main-path") { return false; }
     if func.meta.cold {
         runs_on_every_call(func, bb)
     } else {

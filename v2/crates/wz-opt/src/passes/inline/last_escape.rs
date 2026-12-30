@@ -19,6 +19,7 @@ pub(in crate::passes) fn frees_local_slot(
     args: &[u32],
     callee_inst_count: usize,
 ) -> bool {
+    if crate::skips("last-escape") { return false; }
     callee_inst_count <= MAX_CALLEE_INSTS
         && args.iter().zip(&callee.params).any(|(&arg, &param)| {
             ptr_base_slot(caller, ValueId::new(arg)).is_some_and(|slot| {

@@ -21,6 +21,7 @@ pub(super) fn is_worth_inlining(
     call_inst: &Inst,
     tier: Option<Tier>,
 ) -> bool {
+    if crate::skips("slot-drop") { return false; }
     if !summary.is_drop_glue
         || summary.live_insts > MAX_SOLE_TAKER_INSTS
         || tier == Some(Tier::Cold)

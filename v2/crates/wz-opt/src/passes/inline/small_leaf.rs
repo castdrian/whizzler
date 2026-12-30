@@ -11,6 +11,7 @@ pub(super) const THRESHOLD: u32 = 4 * MAX_WORK as u32;
 /// Whether a leaf of `insts` instructions does little work besides naming constants, which fold
 /// into the instructions using them.
 pub(super) fn is_small(leaf: &Function, insts: usize) -> bool {
+    if crate::skips("small-leaf") { return false; }
     insts <= MAX_INSTS && super::count_cost_insts(leaf, false, None).0 <= MAX_WORK
 }
 
