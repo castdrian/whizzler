@@ -1,5 +1,7 @@
 //! Cost-model function inliner with bottom-up SCC traversal and `cold_tier`
 //! `-O3` auto-tiering (`06-wz-opt.md` §3.9).
+mod absorb;
+pub use absorb::absorb_sole_callees;
 mod feature_followup;
 mod constant_args;
 mod main_path;

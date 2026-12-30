@@ -109,7 +109,7 @@ pub use hot_split::HotFastPathSplitPass;
 pub use hot_split_frameless::FramelessFastPathSplitPass;
 pub use hot_split_sig::PreInlineHotSplitPass;
 pub use icf::BisimulationIcfPass;
-pub use inline::InlinePass;
+pub use inline::{InlinePass, absorb_sole_callees};
 pub use instcombine::InstCombinePass;
 pub use invoke_to_call::InvokeToCallPass;
 pub use licm::LicmPass;
