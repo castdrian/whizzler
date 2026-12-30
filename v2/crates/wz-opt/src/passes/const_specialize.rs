@@ -60,6 +60,8 @@ pub struct ConstSpecializePass;
 mod bounded_calls;
 #[path = "const_ctor_fold.rs"]
 pub mod const_ctor_fold;
+#[path = "const_field_ipcp.rs"]
+mod const_field_ipcp;
 #[path = "const_slice_fields.rs"]
 mod const_slice_fields;
 #[path = "fmt_write_direct.rs"]
@@ -116,8 +118,7 @@ impl ModulePass for ConstSpecializePass {
         // Fold constant `.rodata`-slice allocating constructors (e.g. `IntoUrlSealed::into_url` /
         // `Url::parse("http://...")`) via bounded two-run differential interpretation so downstream
         // `HeapOptPass` can stack-promote non-escaping allocations and fold `Result::Ok` checks.
-        let mut ctor_mutated = const_ctor_fold::fold_const_ctors(module);
-        ctor_mutated.extend(const_ctor_fold::tune_raw_vec_byte_min_cap(module));
+        let ctor_mutated = const_ctor_fold::fold_const_ctors(module);
         let ctor_changed = !ctor_mutated.is_empty();
         for &fid in &ctor_mutated {
             analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
@@ -301,6 +302,14 @@ impl ModulePass for ConstSpecializePass {
             fold.apply(module.defined_func_mut(id).unwrap(), site);
         }
         if candidates.is_empty() {
+            let cf_addr_taken = collect_ipcp_addr_taken(module);
+            let cf_mutated = const_field_ipcp::run(module, &cf_addr_taken);
+            if !cf_mutated.is_empty() {
+                ipcp_changed = true;
+                for &fid in &cf_mutated {
+                    analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+                }
+            }
             return if folded || ipcp_changed || devirt_changed || csf_changed || ctor_changed {
                 Ok(PreservedAnalyses::NONE)
             } else {
@@ -537,6 +546,15 @@ impl ModulePass for ConstSpecializePass {
                 inst.aux = caller.aux_calls.len() as u16;
                 caller.aux_calls.push(cd);
                 mutated_callers.insert(caller_id);
+            }
+        }
+
+        let cf_addr_taken = collect_ipcp_addr_taken(module);
+        let cf_mutated = const_field_ipcp::run(module, &cf_addr_taken);
+        if !cf_mutated.is_empty() {
+            ipcp_changed = true;
+            for &fid in &cf_mutated {
+                analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
             }
         }
 
