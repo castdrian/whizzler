@@ -9,6 +9,7 @@ use wz_target::OptLevel;
 use crate::{CodegenError, FxHashMap};
 
 mod branch_guess;
+mod cold_arms;
 mod cold_layout;
 mod detours;
 mod dispatch;
@@ -445,6 +446,16 @@ pub fn build_with_opt_and_scratch(
     scratch.remap.clear();
     scratch.remap.extend(0..mcount as u32);
 
+    let dispatch_paths = dispatch::DispatchPaths::find(f, &out.blocks);
+    let inline_arms = if dispatch_paths.is_some() {
+        Vec::new()
+    } else {
+        cold_arms::inline_arms(f, &out.blocks)
+    };
+    for arm in &inline_arms {
+        out.blocks[arm.block].cold = false;
+    }
+
     // Sink cold blocks that do not dominate any hot block to the end of the function,
     // while keeping any cold predecessor needed to preserve valid RPO (every non-entry block
     // retains at least one strictly earlier predecessor, and every dominator precedes all
@@ -491,7 +502,6 @@ pub fn build_with_opt_and_scratch(
 
     // Collect explicit directed edge weights from IR `branch_weights` and `invoke` edges.
     scratch.edge_weights.clear();
-    let dispatch_paths = dispatch::DispatchPaths::find(f, &out.blocks);
     if let Some(paths) = &dispatch_paths {
         for from in 0..mcount {
             if let Some((to, weight)) = paths.jump_weight(&out.blocks, from) {
@@ -549,6 +559,10 @@ pub fn build_with_opt_and_scratch(
             }
             _ => {}
         }
+    }
+
+    for arm in &inline_arms {
+        scratch.edge_weights.retain(|&(from, _), _| from != arm.branch as u32);
     }
 
     // Weight- and cold-aware greedy hot-trace layout over `keep_early` blocks, followed
@@ -965,6 +979,9 @@ pub fn build_with_opt_and_scratch(
     }
 
     cold_layout::append_cold_traces(blocks_ref, &idom, &mut scratch.placed, &mut scratch.new_order);
+    for arm in &inline_arms {
+        out.blocks[arm.block].cold = true;
+    }
 
     let order_changed = scratch.new_order.iter().enumerate().any(|(i, &old)| i != old);
     if order_changed {
