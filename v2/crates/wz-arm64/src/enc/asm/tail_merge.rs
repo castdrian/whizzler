@@ -180,7 +180,8 @@ impl Assembler {
                 }
                 continue;
             }
-            let Some(key) = item_key(item, &positions) else {
+            let before_table = matches!(self.items.get(i + 1..i + 3), Some([Item::Bind(_), Item::JumpTable { .. }]));
+            let Some(key) = item_key(item, &positions).filter(|_| !before_table) else {
                 open.clear();
                 continue;
             };
@@ -538,6 +539,18 @@ mod tests {
         assert_eq!(code.len(), 2 + 4 + 2 + 2 + 1);
         assert_eq!(code[7], 0x17FF_FFFC);
         assert_eq!(code[9], 0x17FF_FFFA);
+    }
+
+    #[test]
+    fn every_jump_table_keeps_its_own_dispatch() {
+        const BR: u32 = 0xD61F_0200;
+        for heat in [Heat::Cold, Heat::Straight, Heat::Loop] {
+            let code = four_blocks(heat, |a, arm, join| {
+                step(a, arm as u16);
+                a.jump_table(Gpr::new(9), Gpr::new(16), Gpr::new(17), &vec![join; 4 * arm]);
+            });
+            assert_eq!(code.iter().filter(|&&word| word == BR).count(), 3, "{heat:?}");
+        }
     }
 
     #[test]

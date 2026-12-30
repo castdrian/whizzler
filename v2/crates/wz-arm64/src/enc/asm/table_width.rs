@@ -94,12 +94,23 @@ impl TableWidth {
 }
 
 /// Whether `items` end with the dispatch that [`Assembler::jump_table`] writes before a table.
+///
+/// A label inside it means that another table's dispatch jumps here, so its loads must stay as they are.
 fn ends_with_dispatch(items: &[Item], base: Label) -> bool {
-    let [.., Item::Word(load), Item::Word(add), Item::Word(br), Item::Bind(table)] = items else {
+    let [
+        ..,
+        Item::PcRel { target, .. },
+        Item::Word(load),
+        Item::Word(add),
+        Item::Word(br),
+        Item::Bind(table),
+    ] = items
+    else {
         return false;
     };
     let (table_reg, offset) = (load >> 5 & 31, load & 31);
-    *table == base
+    *target == base
+        && *table == base
         && load & 0xffe0_fc00 == LOAD_WORD
         && *add == ADD | offset << 16 | table_reg << 5 | table_reg
         && *br == BR | table_reg << 5

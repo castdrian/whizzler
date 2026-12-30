@@ -95,3 +95,17 @@ fn a_dispatch_that_was_changed_keeps_wide_entries() {
     });
     assert_eq!(table, Some(super::TableWidth::Word));
 }
+
+#[test]
+fn a_dispatch_that_another_table_uses_keeps_wide_entries() {
+    let (mut a, _) = dispatch(1);
+    let load = a.items.iter().position(|item| matches!(item, Item::PcRel { .. })).unwrap() + 1;
+    let shared = a.new_label();
+    a.items.insert(load, Item::Bind(shared));
+    a.narrow_tables();
+    let table = a.items.iter().find_map(|item| match item {
+        Item::JumpTable { width, .. } => Some(*width),
+        _ => None,
+    });
+    assert_eq!(table, Some(super::TableWidth::Word));
+}
