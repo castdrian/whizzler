@@ -29,7 +29,7 @@ struct Site {
 ///
 /// Only for a complete program whose unexported functions are internal.
 pub fn absorb_sole_callees(module: &mut Module, cfg: &OptPipelineConfig, threads: usize) -> Result<usize, String> {
-    if cfg.level != OptLevel::Aggressive || !module.global_asm.is_empty() {
+    if cfg.level != OptLevel::Aggressive {
         return Ok(0);
     }
     let sites = sole_sites(module);
@@ -119,7 +119,8 @@ fn sole_sites(module: &Module) -> FxHashMap<FuncId, Site> {
             let vanishes = matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
                 && !callee.meta.pin_identity
                 && !callee.meta.no_inline
-                && !callee.name.contains(".__wz_");
+                && !callee.name.contains(".__wz_")
+                && !module.global_asm.iter().any(|asm| asm.contains(callee.name.as_str()));
             site.filter(|_| vanishes).map(|site| (id, site))
         })
         .collect()
