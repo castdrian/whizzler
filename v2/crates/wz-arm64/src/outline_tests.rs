@@ -34,6 +34,7 @@ fn skips_functions_with_soft_flushed_literal_pool_ending_in_ret_word() {
             is_cold: false,
             non_code_ranges: Vec::new(),
             pc_rel_targets: Vec::new(),
+            dead_ends: vec![],
             shrink_wrap: None,
         };
         2
@@ -130,6 +131,7 @@ fn cold_tails_outlines_panic_and_trap_tails_without_touching_hot_epilogues() {
             is_cold: false,
             non_code_ranges: Vec::new(),
             pc_rel_targets: Vec::new(),
+            dead_ends: vec![],
             shrink_wrap: None,
         })
         .collect();
@@ -437,6 +439,7 @@ fn cold_tails_outlines_adrp_pageoff_pairs_and_guards_splits_and_lsda() {
         is_cold: false,
         non_code_ranges: Vec::new(),
         pc_rel_targets: Vec::new(),
+        dead_ends: vec![],
         shrink_wrap: None,
     };
 
@@ -923,6 +926,7 @@ fn cold_tails_outlines_after_earlier_jump_table_and_blocks_overlap_or_target() {
             has_jump_table: true,
             non_code_ranges: vec![(4, 12)],
             pc_rel_targets: vec![12],
+            dead_ends: vec![],
             ..OutlineFuncMeta::default()
         };
         4
@@ -949,6 +953,7 @@ fn cold_tails_outlines_after_earlier_jump_table_and_blocks_overlap_or_target() {
             has_jump_table: true,
             non_code_ranges: vec![(4, 12)],
             pc_rel_targets: vec![20],
+            dead_ends: vec![],
             ..OutlineFuncMeta::default()
         };
         4
@@ -974,6 +979,7 @@ fn cold_tails_outlines_after_earlier_jump_table_and_blocks_overlap_or_target() {
             has_jump_table: true,
             non_code_ranges: vec![(12, 20)],
             pc_rel_targets: Vec::new(),
+            dead_ends: vec![],
             ..OutlineFuncMeta::default()
         };
         4
@@ -1295,6 +1301,7 @@ fn cold_tails_outlines_trapless_noreturn_panic_and_lp_nonzero_and_after_jump_tab
             has_jump_table: true,
             non_code_ranges: vec![(12, 16)],
             pc_rel_targets: vec![16],
+            dead_ends: vec![],
             ..OutlineFuncMeta::default()
         };
         2

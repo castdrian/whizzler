@@ -49,7 +49,7 @@ pub use outline_codec::{CachedOutlineMeta, CachedShrinkWrapOffsets};
 /// `WFC6` cache namespace reserved for cross-crate canonicalized monomorphization bodies.
 pub const WFC6_NS_MONO_BODY: u32 = 2;
 
-const MONO_KEY_DOMAIN: &[u8] = b"WZ_MONO_WFC6_V3";
+const MONO_KEY_DOMAIN: &[u8] = b"WZ_MONO_WFC6_V4";
 const FUNC_ABI_DOMAIN: &[u8] = b"WZ_FUNC_ABI_V1";
 const DATA_ABI_DOMAIN: &[u8] = b"WZ_DATA_ABI_V2";
 const RODATA_CONTENT_DOMAIN: &[u8] = b"WZ_RODATA_V1";

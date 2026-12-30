@@ -536,37 +536,41 @@ pub struct VCode {
 }
 
 impl VCode {
-    /// Drop the dead normal edge of an invoke that can only unwind. The call
-    /// and its exception edge still emit normally, including both LSDA labels.
-    /// Leave a real instruction after the call so LR stays inside the function.
-    pub(crate) fn skip_unreachable_returns(&self, skip: &mut [bool], target: &mut [usize]) {
-        let last = self.blocks.iter().rposition(|b| {
-            b.start < b.end && matches!(
-                self.insts[b.end as usize - 1].kind,
-                MKind::Ret | MKind::TailCall { .. } | MKind::Invoke { .. }
-            )
-        });
-        let Some(last) = last else { return };
-        for (p, pred) in self.blocks[..last].iter().enumerate() {
-            if skip[p] || pred.start == pred.end {
+    /// Drops the trap blocks after calls that can only unwind. The calls and their exception
+    /// edges still emit normally, including both LSDA labels, and a real instruction stays after
+    /// each call so LR stays inside the function. `shared` also drops a trap that several such
+    /// calls share; the emitter then leaves out their jumps to it.
+    pub(crate) fn skip_unreachable_returns(&self, shared: bool, skip: &mut [bool], target: &mut [usize]) {
+        let ends_in = |b: &VBlock, f: fn(&MKind) -> bool| b.start < b.end && f(&self.insts[b.end as usize - 1].kind);
+        let Some(last) = self.blocks.iter().rposition(|b| {
+            ends_in(b, |k| matches!(k, MKind::Ret | MKind::TailCall { .. } | MKind::Invoke { .. }))
+        }) else {
+            return;
+        };
+        for n in 0..self.blocks.len() {
+            let preds = &self.blocks[n].preds;
+            let first = preds.iter().map(|p| p.0 as usize).min().unwrap_or(n);
+            if skip[n] || !self.is_dead_return(n as MBlock) || (!shared && (preds.len() != 1 || n <= first)) {
                 continue;
             }
-            let MKind::Invoke { normal, unwind, .. } = self.insts[pred.end as usize - 1].kind
-            else { continue };
-            let n = normal as usize;
-            let block = &self.blocks[n];
-            // Never redirect a shared exit, an explicit trap, or a handler.
-            if n <= p || normal == unwind || skip[n] || block.preds.as_slice() != [Block(p as u32)]
-                || block.end != block.start + 1
-                || !matches!(self.insts[block.start as usize].kind, MKind::Unreachable { .. })
-            {
-                continue;
+            let only_calls = !preds.is_empty()
+                && preds.iter().map(|p| p.0 as usize).all(|p| {
+                    p < last
+                        && !skip[p]
+                        && self.blocks[p].start < self.blocks[p].end
+                        && matches!(self.insts[self.blocks[p].end as usize - 1].kind, MKind::Invoke { normal, unwind, .. } if normal != unwind && normal as usize == n)
+                });
+            if only_calls {
+                skip[n] = true;
+                target[n] = (first + 1..=last).find(|&i| !skip[i]).expect("live return PC");
             }
-            // The next live block is just an address for the unused normal label.
-            // Each scan stops no later than the next invoke (which cannot be skipped).
-            skip[n] = true;
-            target[n] = (p + 1..=last).find(|&i| !skip[i]).expect("live return PC");
         }
+    }
+
+    /// Whether block `b` only traps because the call before it never returns.
+    pub(crate) fn is_dead_return(&self, b: MBlock) -> bool {
+        let block = &self.blocks[b as usize];
+        block.end == block.start + 1 && matches!(self.insts[block.start as usize].kind, MKind::Unreachable { .. })
     }
 
     pub fn new_vreg(&mut self, class: RegClass) -> VReg {
@@ -1441,16 +1445,54 @@ mod dce_tests {
         vc.blocks[1].preds = vec![Block(0), Block(2)];
         let mut skip = [false; 3];
         let mut targets = [0, 1, 2];
-        vc.skip_unreachable_returns(&mut skip, &mut targets);
+        vc.skip_unreachable_returns(false, &mut skip, &mut targets);
         assert_eq!(skip, [false; 3]);
         vc.blocks[1].preds.pop();
         vc.insts[2].kind = MKind::Unreachable { imm: 1 };
-        vc.skip_unreachable_returns(&mut skip, &mut targets);
+        vc.skip_unreachable_returns(false, &mut skip, &mut targets);
         assert_eq!(skip, [false; 3]);
         vc.insts[2].kind = MKind::Ret;
-        vc.skip_unreachable_returns(&mut skip, &mut targets);
+        vc.skip_unreachable_returns(false, &mut skip, &mut targets);
         assert_eq!(skip, [false, true, false]);
         assert_eq!(targets[1], 2);
+    }
+
+    #[test]
+    fn a_trap_shared_by_calls_that_only_unwind_is_dropped() {
+        let invoke = MKind::Invoke {
+            tgt: CallTgt::Sym(SymRef(1)),
+            normal: 2,
+            unwind: 3,
+            unwind_ir: wz_ir::BlockId::new(3),
+        };
+        let build = |kinds: [MKind; 5]| {
+            let mut vc = VCode::default();
+            for (kind, start) in kinds.into_iter().zip(0..) {
+                vc.insts.push(VInst {
+                    is_call: matches!(kind, MKind::Invoke { .. }),
+                    kind,
+                    ops_start: 0,
+                    ops_len: 0,
+                    move_dst: VInst::NO_MOVE,
+                    move_src: VInst::NO_MOVE,
+                    ir_inst: None,
+                });
+                vc.blocks.push(VBlock { start, end: start + 1, ..VBlock::default() });
+            }
+            vc.blocks[2].preds = vec![Block(0), Block(1)];
+            vc
+        };
+        let dropped = |vc: &VCode, shared: bool| {
+            let mut skip = [false; 5];
+            vc.skip_unreachable_returns(shared, &mut skip, &mut [0, 1, 2, 3, 4]);
+            skip[2]
+        };
+        let trap = MKind::Unreachable { imm: 1 };
+        let calls = build([invoke.clone(), invoke.clone(), trap.clone(), MKind::Ret, MKind::Ret]);
+        assert!(dropped(&calls, true));
+        assert!(!dropped(&calls, false));
+        let branch = build([invoke, MKind::Jump { target: 2 }, trap, MKind::Ret, MKind::Ret]);
+        assert!(!dropped(&branch, true));
     }
 
     #[test]

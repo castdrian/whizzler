@@ -49,6 +49,8 @@ pub struct EmitOutput {
     pub invoke_sites: Vec<ResolvedInvokeSite>,
     /// Sorted, deduplicated byte offsets of every emitted non-`Invoke` `bl`/`blr` in `[0, code_end)`.
     pub non_invoke_call_offsets: Vec<u32>,
+    /// Byte offsets right after calls that never return and have no trap behind them.
+    pub dead_ends: Vec<u32>,
     pub epilog_offsets: Vec<u32>,
     pub prolog_setup_nops: usize,
     pub inst_offsets: Vec<(u32, u32)>,
@@ -92,6 +94,9 @@ struct Emitter<'a> {
     next_emitted: Vec<Option<usize>>,
     invoke_sites: Vec<(Label, Label, BlockId, MBlock)>,
     non_invoke_call_labels: Vec<Label>,
+    /// Bound after calls that never return, where the trap was left out.
+    dead_ends: Vec<Label>,
+    dead_returns: Vec<bool>,
     epilog_labels: Vec<Label>,
     slow_epilog_spans: Vec<emit_shrink_wrap::Span>,
     /// Block and instructions of every frame teardown that does not end the function.
@@ -108,6 +113,7 @@ struct Emitter<'a> {
     min_opt_offset: u32,
     last_trap_imm: Option<u16>,
     last_was_call: bool,
+    last_call_end: u32,
     last_code_block: usize,
     has_jump_table: bool,
     /// Cached `x17 == base_gpr + base_off` valid within the current basic block until any
@@ -526,8 +532,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 seen_lp.insert(sig, b);
             }
         }
-        if layout.shrink_wrap.is_none() && !l.has_inline_asm && !l.vcode.record_block_offsets {
-            l.vcode.skip_unreachable_returns(&mut skip_block, &mut resolved_target);
+        let unwinds_by_call = format != ObjectFormat::Coff;
+        if (unwinds_by_call || layout.shrink_wrap.is_none()) && !l.has_inline_asm && !l.vcode.record_block_offsets {
+            l.vcode.skip_unreachable_returns(unwinds_by_call, &mut skip_block, &mut resolved_target);
         }
     }
 
@@ -553,6 +560,8 @@ pub fn emit_function_with_opt_syms_and_scratch(
         next_emitted,
         invoke_sites: Vec::new(),
         non_invoke_call_labels: Vec::new(),
+        dead_ends: Vec::new(),
+        dead_returns: Vec::new(),
         epilog_labels: Vec::new(),
         slow_epilog_spans: Vec::new(),
         region_exits: Vec::new(),
@@ -568,6 +577,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         min_opt_offset: min_bytes,
         last_trap_imm: None,
         last_was_call: false,
+        last_call_end: 0,
         last_code_block: 0,
         has_jump_table: false,
         x17_base: None,
@@ -620,6 +630,10 @@ pub fn emit_function_with_opt_syms_and_scratch(
             } else {
                 None
             };
+            if single_trap.is_some() && matches!(l.vcode.insts[blk.end as usize - 1].kind, MKind::Unreachable { .. }) {
+                e.dead_returns.resize(nb, false);
+                e.dead_returns[b] = true;
+            }
             if let Some(imm) = single_trap
                 && let Some((target_b, prev_imm)) = prev_trap
                 && prev_imm == imm
@@ -828,6 +842,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
             if i + 1 == blk.end
                 && let Some(t_lbl) = trap_tail_labels[b]
             {
+                if e.follows_dead_call(&l.vcode.insts[i as usize].kind) {
+                    e.mark_dead_end();
+                }
                 e.a.bind(t_lbl);
                 e.last_trap_imm = None;
                 e.last_was_call = false;
@@ -917,15 +934,21 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.a.peephole_tail_merge_mov_ret();
     }
     if !skip_opts && patchable_min_prefix == 0 {
+        if format != ObjectFormat::Coff {
+            emit_edges::merge_tails(&mut e, &skip_block, func_is_cold);
+        }
         let allow_b_to_ret = format != ObjectFormat::Coff
             && e.layout.shrink_wrap.is_none()
             && !e.has_inline_asm;
-        let allow_elide_noreturn_brk = e.layout.shrink_wrap.is_none();
+        let allow_elide_noreturn_brk = e.layout.shrink_wrap.is_none() || format != ObjectFormat::Coff;
         e.a.peephole_branch_folding_with_noreturn(
             allow_b_to_ret,
             allow_elide_noreturn_brk,
             e.noreturn_syms,
         );
+        if format != ObjectFormat::Coff && emit_edges::relink_jumps(&mut e, &skip_block, func_is_cold) {
+            e.a.peephole_branch_folding_with_noreturn(allow_b_to_ret, allow_elide_noreturn_brk, e.noreturn_syms);
+        }
         e.a.peephole_misc_cleanup();
         e.a.peephole_size_and_bool_cleanup();
         e.a.peephole_extra();
@@ -945,6 +968,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
     let pending_invokes = e.invoke_sites;
     let pending_seh_invokes = e.seh_invoke_labels;
     let non_invoke_call_labels = e.non_invoke_call_labels;
+    let dead_ends = e.dead_ends;
     let epilog_labels = e.epilog_labels;
     let slow_epilog_spans = e.slow_epilog_spans;
     let region_exits = e.region_exits;
@@ -959,7 +983,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         .and_then(|l| asm.label_offset(l))
         .unwrap_or(0);
 
-    let invoke_sites: Vec<ResolvedInvokeSite> = pending_invokes
+    let mut invoke_sites: Vec<ResolvedInvokeSite> = pending_invokes
         .into_iter()
         .map(|(start_lbl, end_lbl, unwind_ir, unwind_m)| {
             let start = asm.label_offset(start_lbl).unwrap_or(0);
@@ -972,7 +996,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 unwind_ir,
             }
         })
+        .filter(|site| site.length > 0)
         .collect();
+    invoke_sites.sort_unstable_by_key(|site| site.start);
 
     let mut non_invoke_call_offsets: Vec<u32> = non_invoke_call_labels
         .into_iter()
@@ -980,6 +1006,8 @@ pub fn emit_function_with_opt_syms_and_scratch(
         .collect();
     non_invoke_call_offsets.sort_unstable();
     non_invoke_call_offsets.dedup();
+
+    let dead_ends: Vec<u32> = dead_ends.into_iter().filter_map(|label| asm.label_offset(label)).collect();
 
     let epilog_offsets: Vec<u32> = epilog_labels
         .into_iter()
@@ -1019,6 +1047,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         asm,
         invoke_sites,
         non_invoke_call_offsets,
+        dead_ends,
         epilog_offsets,
         prolog_setup_nops,
         inst_offsets,
@@ -2397,6 +2426,26 @@ impl Emitter<'_> {
         rt_n <= b && rt_t > b
     }
 
+    /// Whether block `b` only traps because the call before it never returns.
+    fn is_dead_return(&self, b: u32) -> bool {
+        let resolved = self.resolved_target.get(b as usize).map_or(b as usize, |&to| to);
+        self.vc.is_dead_return(b) || self.dead_returns.get(resolved).is_some_and(|&dead| dead)
+    }
+
+    fn follows_dead_call(&self, kind: &MKind) -> bool {
+        self.format != ObjectFormat::Coff
+            && self.last_was_call
+            && self.last_call_end == self.a.nominal_offset()
+            && self.can_dedup_trap()
+            && matches!(kind, MKind::Unreachable { .. })
+    }
+
+    fn mark_dead_end(&mut self) {
+        let label = self.a.new_label();
+        self.a.bind(label);
+        self.dead_ends.push(label);
+    }
+
     fn jump(&mut self, b: usize, target: u32) {
         if !self.next_is(b, target) {
             self.a.b(self.labels[target as usize]);
@@ -2415,8 +2464,7 @@ impl Emitter<'_> {
         preserve_cache_on_term: bool,
     ) -> Result<(), CodegenError> {
         let vi = &self.vc.insts[i];
-        let prev_was_call = self.last_was_call;
-        self.last_was_call = false;
+        let prev_was_call = self.last_was_call && self.last_call_end == self.a.nominal_offset();
         let keep_imm_cache = matches!(
             &vi.kind,
             MKind::Real(_)
@@ -2686,6 +2734,7 @@ impl Emitter<'_> {
                 if let Some((s_lbl, e_lbl)) = crate::emit_win::emit_call_with_optional_seh_span(&mut self.a, *tgt, reg_tgt, seh_state.is_some()) {
                     self.seh_invoke_labels.push((s_lbl, e_lbl, seh_state.unwrap()));
                 }
+                self.last_call_end = self.a.nominal_offset();
             }
             MKind::TailCall { tgt } => {
                 self.x17_base = None;
@@ -2705,12 +2754,24 @@ impl Emitter<'_> {
                 } else {
                     self.invoke_sites.push((start_lbl, end_lbl, *unwind_ir, *unwind));
                 }
-                self.jump(b, *normal);
+                if self.format == ObjectFormat::Coff || !self.can_dedup_trap() || !self.is_dead_return(*normal) {
+                    self.jump(b, *normal);
+                } else {
+                    self.mark_dead_end();
+                }
             }
             MKind::Ret => self.epilogue(b),
             MKind::Jump { target } => {
                 self.x17_base = None;
-                self.jump(b, *target);
+                if self.format != ObjectFormat::Coff
+                    && prev_was_call
+                    && self.can_dedup_trap()
+                    && self.is_dead_return(*target)
+                {
+                    self.mark_dead_end();
+                } else {
+                    self.jump(b, *target);
+                }
             }
             MKind::BrFlags { cond, taken, not_taken } => {
                 self.x17_base = None;
@@ -2848,11 +2909,13 @@ impl Emitter<'_> {
                 if self.is_naked {
                     // Naked functions emit only their `naked_asm!` body (no trailing `brk`).
                 } else if self.can_dedup_trap()
-                    && self.layout.shrink_wrap.is_none()
+                    && (self.layout.shrink_wrap.is_none() || self.format != ObjectFormat::Coff)
                     && prev_was_call
-                    && b < self.last_code_block
+                    && (b < self.last_code_block || self.format != ObjectFormat::Coff)
                 {
-                    // Elide dead `brk` after noreturn `bl` while LR stays strictly `< code_end`.
+                    // The call never returns, and unwinders look up the call itself. Only Windows looks
+                    // up the return address, which has to stay strictly `< code_end`.
+                    self.mark_dead_end();
                 } else if !self.can_dedup_trap() || self.last_trap_imm != Some(*imm) {
                     self.a.emit(A64Inst::Brk { imm: *imm });
                     self.last_trap_imm = Some(*imm);
@@ -6047,6 +6110,8 @@ fn compute_dead_remat_defs(vc: &VCode, alloc: &AllocOutput, skip_inst: &[bool]) 
 
 #[cfg(test)]
 mod tests {
+    mod stubs;
+    mod traps;
     use super::*;
     use crate::enc::encode;
     use crate::regs::{pv, px};
@@ -6328,6 +6393,8 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
+            dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6343,6 +6410,7 @@ mod tests {
             min_opt_offset: 0,
             last_trap_imm: None,
             last_was_call: false,
+            last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6441,6 +6509,8 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
+            dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6456,6 +6526,7 @@ mod tests {
             min_opt_offset: 0,
             last_trap_imm: None,
             last_was_call: false,
+            last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6692,6 +6763,8 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
+            dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6707,6 +6780,7 @@ mod tests {
             min_opt_offset: 0,
             last_trap_imm: None,
             last_was_call: false,
+            last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6869,6 +6943,8 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
+            dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6884,6 +6960,7 @@ mod tests {
             min_opt_offset: 0,
             last_trap_imm: None,
             last_was_call: false,
+            last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -7081,6 +7158,8 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
+            dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -7096,6 +7175,7 @@ mod tests {
             min_opt_offset: 0,
             last_trap_imm: None,
             last_was_call: false,
+            last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -7127,6 +7207,8 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
+            dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -7142,6 +7224,7 @@ mod tests {
             min_opt_offset: 0,
             last_trap_imm: None,
             last_was_call: false,
+            last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -7631,40 +7714,6 @@ mod tests {
     }
 
     #[test]
-    fn copy_dyn_32_stub_emits_frameless_tail_branch_for_macho_elf_and_coff() {
-        let copy_sym = SymRef(10);
-        let memcpy_sym = SymRef(3);
-        let b_memcpy = encode(&A64Inst::B { offset: 0 });
-        for (fmt, want_reloc, expect_macho_frameless) in [
-            (ObjectFormat::MachO, wz_obj::RelocKind::Arm64Branch26, true),
-            (ObjectFormat::Elf, wz_obj::RelocKind::Arm64Branch26, false),
-            (ObjectFormat::Coff, wz_obj::RelocKind::CoffArm64Branch26, false),
-        ] {
-            let stub = emit_copy_dyn_32_stub(fmt, copy_sym, memcpy_sym).expect("emit stub");
-            assert_eq!(stub.sym, copy_sym);
-            assert_eq!(stub.name, "__wz_copy_dyn_32");
-            assert_eq!(stub.relocs.len(), 1);
-            assert_eq!(stub.relocs[0].symbol.0, memcpy_sym.0);
-            assert_eq!(stub.relocs[0].kind, want_reloc);
-            let ws: Vec<u32> = stub
-                .bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c))
-                .collect();
-            assert!(ws.contains(&b_memcpy), "expected tail branch `b memcpy` in stub: {ws:#x?}");
-            assert!(ws.contains(&encode(&A64Inst::ret())), "expected `ret` in stub");
-            if expect_macho_frameless {
-                assert!(matches!(
-                    stub.unwind,
-                    UnwindRecord::MachoCompact { encoding: UNWIND_ARM64_MODE_FRAMELESS, .. }
-                ));
-            }
-        }
-    }
-
-    #[test]
     fn pure_xtn_inline_asm_unpins_and_fuses_with_ushr_while_impure_stays_pinned() {
         use crate::enc::VecShiftOp;
         use crate::regs::pv;
@@ -7798,80 +7847,6 @@ mod tests {
             assert!(!ws.contains(&shrn), "pinned inline asm must not fuse into shrn: {ws:#x?}");
             assert!(ws.contains(&xtn), "pinned inline asm must keep xtn: {ws:#x?}");
         }
-    }
-
-    #[test]
-    fn elides_mid_function_unreachable_brk_after_call_and_keeps_trailing_and_trap() {
-        let mut vc = VCode::default();
-        let push = |vc: &mut VCode, kind: MKind, is_call: bool| {
-            vc.insts.push(crate::vcode::VInst {
-                kind,
-                ops_start: 0,
-                ops_len: 0,
-                is_call,
-                move_dst: crate::vcode::VInst::NO_MOVE,
-        move_src: crate::vcode::VInst::NO_MOVE,
-                ir_inst: None,
-            });
-        };
-        // b0: Call; Unreachable (mid-function -> brk #1 elided)
-        push(&mut vc, MKind::Call { tgt: CallTgt::Sym(SymRef(5)) }, true);
-        push(&mut vc, MKind::Unreachable { imm: 1 }, false);
-        // b1: Call; Trap (explicit Trap -> brk #1 kept)
-        push(&mut vc, MKind::Call { tgt: CallTgt::Sym(SymRef(6)) }, true);
-        push(&mut vc, MKind::Trap { imm: 1 }, false);
-        // b2: Nop; Unreachable (collapsed into b1's Trap via trap_tail_labels!)
-        push(&mut vc, MKind::Nop, false);
-        push(&mut vc, MKind::Unreachable { imm: 1 }, false);
-        // b3: Call; Unreachable (trailing at code_end -> brk #1 kept)
-        push(&mut vc, MKind::Call { tgt: CallTgt::Sym(SymRef(7)) }, true);
-        push(&mut vc, MKind::Unreachable { imm: 1 }, false);
-        vc.blocks.push(crate::vcode::VBlock { start: 0, end: 2, ..crate::vcode::VBlock::default() });
-        vc.blocks.push(crate::vcode::VBlock { start: 2, end: 4, ..crate::vcode::VBlock::default() });
-        vc.blocks.push(crate::vcode::VBlock { start: 4, end: 6, ..crate::vcode::VBlock::default() });
-        vc.blocks.push(crate::vcode::VBlock { start: 6, end: 8, ..crate::vcode::VBlock::default() });
-
-        let alloc = AllocOutput {
-            inst_op_start: vec![0; 9],
-            ..AllocOutput::default()
-        };
-        let mi_m = wz_ir::Module::new(wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap());
-        let ctx = crate::ModuleCtx {
-            func_syms: &[],
-            data_syms: &[],
-            extern_data: &[],
-            first_free_sym: 0,
-            pic: true,
-            emit_debug: false,
-            verify_regalloc: false,
-            force_dwarf_unwind: false,
-            patchable_min_prefix: 0,
-            outline_size_opt: false,
-        };
-        let mi = ModuleInfo::new(&mi_m, &ctx);
-        let lowered = Lowered {
-            vcode: vc,
-            frame_objs: Vec::new(),
-            out_args: 0,
-            landing_pads: Vec::new(),
-            itanium_personality: None,
-            itanium_landing_pads: Vec::new(),
-            has_calls: true,
-            has_inline_asm: false,
-            force_fp: false,
-            is_naked: false,
-        };
-        let layout = FrameLayout {
-            os: Os::MacOs,
-            ..FrameLayout::default()
-        };
-        let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, false, 0, OptLevel::Default).unwrap();
-        let ws: Vec<u32> = em.asm.code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        let brk1 = encode(&A64Inst::Brk { imm: 1 });
-        // Expect prologue (2 insts) + b0(bl) + b1(bl; brk) + b2(collapsed) + b3(bl; brk) = 7 insts, 2 brks.
-        assert_eq!(ws.iter().filter(|&&w| w == brk1).count(), 2, "expected 2 brk #1 total: {ws:#x?}");
-        assert_eq!(ws.last().copied(), Some(brk1), "trailing call; unreachable must keep brk #1");
-        assert!(!ws.windows(2).any(|w| w == [brk1, brk1]), "no consecutive brk; brk allowed");
     }
 
     #[test]

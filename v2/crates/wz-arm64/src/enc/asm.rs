@@ -309,6 +309,8 @@ impl AsmScratch {
 
 mod rotate;
 mod repeat_test;
+pub(crate) mod relink;
+pub(crate) mod tail_merge;
 /// Per-function AArch64 assembler.
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {
@@ -755,10 +757,7 @@ impl Assembler {
         self.push(Item::Word(encode(&A64Inst::Br { rn: t1 })), 4);
         self.bind(table);
         self.push(
-            Item::JumpTable {
-                base: table,
-                targets: targets.to_vec(),
-            },
+            Item::JumpTable { base: table, targets: targets.to_vec() },
             4 * targets.len() as u32,
         );
         self.after_terminator();

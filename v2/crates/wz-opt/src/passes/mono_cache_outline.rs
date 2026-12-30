@@ -25,6 +25,7 @@ pub struct CachedOutlineMeta {
     pub is_cold: bool,
     pub non_code_ranges: Vec<(u32, u32)>,
     pub pc_rel_targets: Vec<u32>,
+    pub dead_ends: Vec<u32>,
     pub shrink_wrap: Option<CachedShrinkWrapOffsets>,
 }
 
@@ -56,6 +57,12 @@ pub(super) fn encode_opt_outline_meta(
     }
     enc.u32(pcr_len);
     for &t in &m.pc_rel_targets {
+        enc.u32(t);
+    }
+    let ends_len = u32::try_from(m.dead_ends.len())
+        .map_err(|_| "CachedOutlineMeta dead_ends exceeds u32::MAX".to_owned())?;
+    enc.u32(ends_len);
+    for &t in &m.dead_ends {
         enc.u32(t);
     }
     match &m.shrink_wrap {
@@ -129,6 +136,7 @@ pub(super) fn decode_opt_outline_meta(
                 non_code_ranges.push((s, e));
             }
             let pc_rel_targets = decode_offsets(rd, code_len)?;
+            let dead_ends = decode_offsets(rd, code_len)?;
             let shrink_wrap = match rd.read_u8()? {
                 0 => None,
                 1 => {
@@ -181,6 +189,7 @@ pub(super) fn decode_opt_outline_meta(
                 is_cold: (flags & 0x10) != 0,
                 non_code_ranges,
                 pc_rel_targets,
+                dead_ends,
                 shrink_wrap,
             }))
         }
@@ -252,6 +261,7 @@ mod tests {
             is_cold: true,
             non_code_ranges: vec![(40, 56)],
             pc_rel_targets: vec![16, 32],
+            dead_ends: vec![36],
             shrink_wrap: Some(CachedShrinkWrapOffsets {
                 slow_prolog_offset: 12,
                 unframed_ranges: vec![(4, 4, 12), (20, 28, 32)],

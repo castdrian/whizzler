@@ -1751,6 +1751,7 @@ fn compile_one(
             is_cold: f.meta.cold,
             non_code_ranges: emitted.asm.non_code_ranges,
             pc_rel_targets: emitted.asm.pc_rel_targets,
+            dead_ends: emitted.dead_ends,
             shrink_wrap: emitted.shrink_wrap_offsets,
         }
     };
