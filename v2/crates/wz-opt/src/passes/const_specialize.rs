@@ -643,7 +643,7 @@ fn zero_selector(f: &Function, caller: &Function, args: &[u32]) -> Option<(usize
     .then_some((idx, 0, ty))
 }
 
-fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
+pub(super) fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
     let ops = func.inst_raw_operands(inst);
     if inst.op == Opcode::Invoke {
         ops.get(2..).unwrap_or(&[])

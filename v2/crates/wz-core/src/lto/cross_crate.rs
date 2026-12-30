@@ -18,7 +18,7 @@ use crate::lto::parallel_emit::{
     should_use_whole_module_fat_lto, write_native_object_cached,
 };
 use crate::lto::rlib_scan::{
-    BodySelection, PendingWzirMember, ScannedLazyArchive, add_standard_runtime_roots,
+    BodySelection, PendingWzirMember, ScannedLazyArchive, add_standard_runtime_roots, retain_linked_std_allocator,
     collect_pure_exe_public_exports, format_temp_artifact_path, is_rust_mangled_symbol,
     scan_rlib_archive_lazy, select_rlib_definitions, write_native_only_rlib_archive,
 };
@@ -201,12 +201,12 @@ fn materialize_with_selection(
     let mut external_roots: HashSet<String> = HashSet::new();
     add_standard_runtime_roots(&mut external_roots);
 
-    if let Some(ref path) = req.allocator_object
-        && let Ok(bytes) = fs::read(path)
-        && let Some(undefs) = wz_obj::read_undefined_symbols(&bytes)
-    {
-        external_roots.extend(undefs);
-    }
+    let shim_calls = req
+        .allocator_object
+        .as_ref()
+        .and_then(|path| wz_obj::read_undefined_symbols(&fs::read(path).ok()?))
+        .unwrap_or_default();
+    external_roots.extend(shim_calls.iter().cloned());
 
     let mut lto_inputs: Vec<LtoInputModule> = Vec::new();
     let mut replaced_local_indices: HashSet<usize> = HashSet::new();
@@ -341,6 +341,7 @@ fn materialize_with_selection(
         }
     }
     expand_root_name_variants(&mut external_roots);
+    retain_linked_std_allocator(&mut external_roots, &shim_calls);
 
     // 3b. Lazy `.rlib` symbol-summary pruning: decode `WZLT` payloads in parallel ONLY
     //     for members reachable from local/external/used/link-section/global-asm roots.
@@ -727,6 +728,8 @@ fn materialize_with_selection(
         gc_dead_module_items(&mut wz_mod.ir, &mut post_meta, Some(&external_roots));
         post_meta.apply_to(&mut wz_mod);
 
+        let config = wz_opt::pipeline::OptPipelineConfig::for_level(tm.opt_level, tm.target);
+        wz_opt::passes::call_system_allocator_directly(&mut wz_mod.ir, &config, &external_roots)?;
         demote_available_externally_for_module(&mut wz_mod);
         if let Some(ref pub_exp) = public_exe_exports {
             let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
