@@ -3,7 +3,7 @@
 //! min/max recognition (`06-wz-opt.md` §3.5).
 
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FCmpPred, FuncEntry, Function,
+    AsmOperandKind, BlockId, CallTarget, ConstData, DataId, EhAux, FCmpPred, FuncEntry, Function,
     ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
@@ -805,6 +805,7 @@ enum Action {
         op: Opcode,
         src: ValueId,
     },
+    RewriteDataAddress(DataId),
     RewriteICmp {
         pred: ICmpPred,
         lhs: ValueId,
@@ -1442,6 +1443,17 @@ impl FunctionPass for InstCombinePass {
                         }
                         if *kb_computed {
                             kb_storage.propagate_from(func, u, &[iid], &mut |ref_iid| push_dirty(ref_iid, next_dirty, dirty_stamp));
+                        }
+                    }
+                    Action::RewriteDataAddress(data) => {
+                        super::const_pointers::load_address(func, iid, data);
+                        push_dirty(iid, next_dirty, dirty_stamp);
+                        if inst.result.is_valid() && inst.result.index() < u.len() {
+                            for &u_iid in &u[inst.result.index()] {
+                                if func.inst_links[u_iid.index()].block.is_valid() {
+                                    push_dirty(u_iid, next_dirty, dirty_stamp);
+                                }
+                            }
                         }
                     }
                     Action::RewriteUnary { op, src } => {
@@ -2812,6 +2824,9 @@ fn try_combine_inst(
                 }
                 if res_ty == TypeId::I1 { val &= 1; }
                 return Some(Action::ReplaceWithConst(res_ty, val));
+            }
+            if res_ty == TypeId::PTR {
+                return super::const_pointers::loaded_address(func, m, ptr).map(Action::RewriteDataAddress);
             }
             if res_ty == TypeId::I8
                 && let Some(idx_v) = match_immutable_rodata_identity_byte_load(func, m, ptr)
