@@ -2,8 +2,9 @@
 //!
 //! Calls whose length is a constant `n <= 16` take the whole expansion below, which
 //! then folds to a few instructions. An ordering call with a dynamic length inside a
-//! loop takes only steps 1 and 2 before the library call; every other call stays as
-//! it is, since the length dispatch costs about 35 instructions per site.
+//! loop takes only steps 1 and 2 before the library call. A function that calls nothing
+//! else takes the whole expansion too, as its short comparisons then need no frame. Every
+//! other call stays as it is, since the length dispatch costs about 35 instructions.
 //! 1. `n == 0` -> `0`
 //! 2. 1st-byte fast reject: `a[0] != b[0]` -> `zext(a[0]) - zext(b[0])` (~80%+ of
 //!    lexicographical B-tree string comparisons exit in 4 instructions!)
@@ -134,11 +135,12 @@ impl FunctionPass for MemcmpInlinePass {
                     continue;
                 }
                 let const_len = const_int_of(func, len_v).map(|(c, _)| c);
+                let saves_frame = const_len.is_none() && makes_one_call(func);
                 let expand = match const_len {
                     Some(c) => c != 0 && c <= MAX_CONST_INLINE_LEN,
                     None => cold_tiers.tier(bb) == Tier::Hot,
-                };
-                if !expand || all_uses_are_eq_ne_zero(func, inst.result) {
+                } && !all_uses_are_eq_ne_zero(func, inst.result);
+                if !expand && !saves_frame {
                     continue;
                 }
                 sites.push(MemcmpSite {
@@ -151,7 +153,7 @@ impl FunctionPass for MemcmpInlinePass {
                     res_v: inst.result,
                     res_ty,
                     call_aux: inst.aux,
-                    first_byte_only: const_len.is_none(),
+                    first_byte_only: const_len.is_none() && !saves_frame,
                 });
                 if sites.len() >= MAX_MEMCMP_INLINE_SITES {
                     break;
@@ -185,6 +187,17 @@ struct MemcmpSite {
     res_ty: TypeId,
     call_aux: u16,
     first_byte_only: bool,
+}
+
+/// Whether `func` makes a single call outside cold blocks, besides calls it returns with.
+fn makes_one_call(func: &Function) -> bool {
+    let warm = (0..func.blocks.len()).filter(|&bi| !func.blocks[bi].cold);
+    let needs_frame = |iid: &InstId| {
+        let next = func.inst_links[iid.index()].next;
+        matches!(func.insts[iid.index()].op, Opcode::Call | Opcode::IndirectCall | Opcode::Invoke)
+            && !(next.is_valid() && func.insts[next.index()].op == Opcode::Return)
+    };
+    warm.flat_map(|bi| func.block_insts(BlockId::from_usize(bi))).filter(needs_frame).take(2).count() == 1
 }
 
 /// Whether `callee_id` is the extern `memcmp` with its standard signature. `bcmp` only
@@ -840,6 +853,7 @@ mod tests {
     enum Site {
         Straight,
         InLoop,
+        OnlyCall,
     }
 
     fn fixture(site: Site, const_len: Option<u64>) -> (Module, FuncId) {
@@ -850,6 +864,7 @@ mod tests {
             "memcmp",
             Signature::new(params.clone(), vec![TypeId::I32], CallingConv::C),
         );
+        let step_fn = mb.declare_extern("step", Signature::new(vec![], vec![], CallingConv::C));
         let fid =
             mb.declare_function("cmp", params, vec![TypeId::I32], CallingConv::Rust);
         let mut fb = mb.build_function(fid);
@@ -861,6 +876,12 @@ mod tests {
         if site == Site::Straight {
             let r = fb.call(memcmp_fn, &[a, b, n], TypeId::I32, None, None).unwrap();
             fb.ret(&[r]);
+        } else if site == Site::OnlyCall {
+            let r = fb.call(memcmp_fn, &[a, b, n], TypeId::I32, None, None).unwrap();
+            let zero = fb.const_int(TypeId::I32, 0);
+            let differs = fb.icmp(ICmpPred::Ne, r, zero);
+            let differs = fb.cast(Opcode::ZExt, differs, TypeId::I32);
+            fb.ret(&[differs]);
         } else {
             let start = fb.const_int(TypeId::I64, 0);
             let (body, exit) = (fb.create_block(), fb.create_block());
@@ -868,6 +889,7 @@ mod tests {
             fb.switch_to_block(body);
             let (phi, i) = fb.phi(TypeId::I64, &[(entry, start)]);
             let r = fb.call(memcmp_fn, &[a, b, n], TypeId::I32, None, None).unwrap();
+            fb.call(step_fn, &[], TypeId::VOID, None, None);
             let next = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
             fb.add_phi_incoming(phi, body, next);
             let more = fb.icmp(ICmpPred::Ult, i, one);
@@ -904,6 +926,7 @@ mod tests {
     fn compare(m: &Module, fid: FuncId, a: &[u8], b: &[u8], host: Host) -> i32 {
         let mut interp = Interpreter::new(m, InterpConfig::default());
         interp.register_extern("memcmp", host);
+        interp.register_extern("step", |_, _| Ok(ExternAction::Return(vec![])));
         let mut pointer = |bytes: &[u8]| match bytes {
             [] => wz_ir::Pointer { alloc: None, offset: 1 },
             _ => interp.memory_mut().alloc_external(bytes, 1, false),
@@ -960,6 +983,19 @@ mod tests {
                 let decided = len == 0 || a[0] != b[0];
                 let host = if decided { no_library_call } else { memcmp_host };
                 let want = a.cmp(&b) as i32;
+                assert_eq!(compare(&m, fid, &a, &b, host), want, "len={len} {a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_only_call_of_a_function_compares_short_lengths_inline() {
+        let (mut m, fid) = fixture(Site::OnlyCall, None);
+        assert_eq!(optimize(&mut m), PreservedAnalyses::NONE);
+        for len in 0..=24usize {
+            for (a, b) in cases(len) {
+                let host = if len <= 16 { no_library_call } else { memcmp_host };
+                let want = i32::from(a != b);
                 assert_eq!(compare(&m, fid, &a, &b, host), want, "len={len} {a:?} {b:?}");
             }
         }

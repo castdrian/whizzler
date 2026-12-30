@@ -1803,7 +1803,7 @@ fn inline_into_caller(
                         .saturating_add(boost)
                         .min(cfg.max_inline_budget.max(950));
                 }
-                if cost > threshold || cfg.whole_program && shared_size::is_too_large(callee, caller_site_count, non_cold_insts + cold_insts, call_site_tier) {
+                if cost > threshold || cfg.whole_program && shared_size::is_too_large(&shared_size::Site { caller, call: &call_inst, callee, callers: caller_site_count, tier: call_site_tier }, module, cfg) {
                     continue;
                 }
             }
