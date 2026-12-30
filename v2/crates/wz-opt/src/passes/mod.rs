@@ -15,6 +15,7 @@ mod cfg_merge_cold_err;
 pub mod cfg_simplify;
 mod cfg_switch_thread;
 mod cold_slot_promote_mixed;
+mod const_pointers;
 pub mod const_specialize;
 pub mod dce_dse;
 pub mod fill_memset;
