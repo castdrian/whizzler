@@ -6,6 +6,7 @@ mod main_path;
 mod small_leaf;
 mod resolve;
 mod reuse;
+mod shared_size;
 #[cfg(test)]
 mod site_tests;
 mod slot_drop;
@@ -1800,7 +1801,7 @@ fn inline_into_caller(
                         .saturating_add(boost)
                         .min(cfg.max_inline_budget.max(950));
                 }
-                if cost > threshold {
+                if cost > threshold || cfg.whole_program && shared_size::is_too_large(callee, caller_site_count, non_cold_insts + cold_insts, call_site_tier) {
                     continue;
                 }
             }

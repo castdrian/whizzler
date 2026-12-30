@@ -306,3 +306,61 @@ pub(super) fn defined_loop_limit(func: &Function, limit: ValueId) -> bool {
     }
     initialized
 }
+
+/// Whether calls make up so much of a loop that saving one jump in each iteration is not worth a
+/// second copy of its header.
+pub(super) fn calls_often(func: &Function, blocks: &[BlockId]) -> bool {
+    const MIN_CALLS: usize = 3;
+    let is_call = |iid: &InstId| matches!(func.insts[iid.index()].op, Opcode::Call | Opcode::Invoke);
+    blocks.iter().flat_map(|&b| func.block_insts(b)).filter(is_call).take(MIN_CALLS).count() == MIN_CALLS
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{FuncId, ICmpPred, Module, ModuleBuilder, TypeId};
+    use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    use super::*;
+    use crate::passes::LoopRotatePass;
+    use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
+
+    fn loop_with_calls(calls: usize) -> (Module, FuncId) {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let step = mb.declare_extern("step", wz_ir::Signature::new(vec![TypeId::I64], vec![], CallingConv::C));
+        let fid = mb.declare_function("run", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        let mut fb = mb.build_function(fid);
+        let [entry, header, body, exit] = std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let (zero, one) = (fb.const_int(TypeId::I64, 0), fb.const_int(TypeId::I64, 1));
+        fb.jump(header);
+        fb.switch_to_block(header);
+        let (phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let more = fb.icmp(ICmpPred::Ult, i, fb.param(0));
+        fb.branch(more, body, exit);
+        fb.switch_to_block(body);
+        for _ in 0..calls {
+            fb.call(step, &[i], TypeId::VOID, None, None);
+        }
+        let next = fb.add(i, one);
+        fb.add_phi_incoming(phi, body, next);
+        fb.jump(header);
+        fb.switch_to_block(exit);
+        fb.ret(&[i]);
+        fb.finish();
+        (mb.finish(), fid)
+    }
+
+    fn rotates(calls: usize, whole_program: bool) -> bool {
+        let (mut module, fid) = loop_with_calls(calls);
+        let cfg = OptPipelineConfig { whole_program, ..OptPipelineConfig::for_level(OptLevel::Aggressive, module.target) };
+        let func = module.defined_func_mut(fid).unwrap();
+        LoopRotatePass.run(func, None, &cfg, &mut FunctionAnalysisCache::default()).unwrap() == PreservedAnalyses::NONE
+    }
+
+    #[test]
+    fn a_loop_of_calls_keeps_its_test_at_the_top_in_a_whole_program() {
+        assert!(rotates(1, true));
+        assert!(!rotates(3, true));
+        assert!(rotates(3, false));
+    }
+}

@@ -252,10 +252,8 @@ impl FunctionPass for LoopRotatePass {
                 loops.loops.sort_by_key(|lp| std::cmp::Reverse(lp.depth));
             }
             for lp in &loops.loops {
-                if func.blocks[lp.header.index()].cold
-                    || cold_tiers
-                        .as_ref()
-                        .is_some_and(|ct| ct.tier(lp.header) == Tier::Cold)
+                if func.blocks[lp.header.index()].cold || cold_tiers.as_ref().is_some_and(|ct| ct.tier(lp.header) == Tier::Cold)
+                    || cfg_opt.whole_program && calls_often(func, &lp.blocks)
                 {
                     continue;
                 }
