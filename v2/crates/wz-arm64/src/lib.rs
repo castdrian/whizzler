@@ -610,7 +610,8 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
                     | IrLinkage::LinkOnceOdr
                     | IrLinkage::Common
                     | IrLinkage::AvailableExternally
-            ) && !f
+            ) && is_known_noreturn_panic_symbol(&f.name)
+                && !f
                     .insts
                     .iter()
                     .any(|i| matches!(i.op, wz_ir::Opcode::Return | wz_ir::Opcode::TailCall))
@@ -1734,6 +1735,7 @@ fn compile_one(
             is_cold: f.meta.cold,
             non_code_ranges: emitted.asm.non_code_ranges,
             pc_rel_targets: emitted.asm.pc_rel_targets,
+            dead_ends: emitted.dead_ends,
             shrink_wrap: emitted.shrink_wrap_offsets,
         }
     };

@@ -414,6 +414,8 @@ pub struct OutlineFuncMeta {
     /// Resolved byte offsets of intra-function PC-relative label anchors (jump-table targets
     /// and `adr` targets). Candidate cuts strictly before any target are rejected.
     pub pc_rel_targets: Vec<u32>,
+    /// Byte offsets right after calls that never return and have no trap behind them.
+    pub dead_ends: Vec<u32>,
     /// Shrink-wrap PC ranges (`slow_prolog_offset`, `unframed_ranges`, `slow_epilog_ranges`)
     /// when `has_shrink_wrap` is true.
     pub shrink_wrap: Option<crate::unwind::ShrinkWrapOffsets>,
@@ -1223,7 +1225,7 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
         // --- 2. Interior and trapless trailing cold/noreturn panic discovery ---
         // Recognizes both:
         //  (a) `...; bl sym; brk/udf` (`emit_brk = true`, replaced by `bl __wz_out_N; brk #1`),
-        //  (b) `...; bl <noreturn_panic_sym>` without trailing trap (`emit_brk = false`,
+        //  (b) `...; bl <noreturn_panic_sym>` or any call in `dead_ends`, without trailing trap (`emit_brk = false`,
         //      replaced by 4-byte `bl __wz_out_N`, stub appends `brk #1` so both forms deduplicate).
         let allow_interior = (cold_tails_only || sw_info.is_some())
             && matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)
@@ -1284,7 +1286,8 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                     };
                     if bl_ri == usize::MAX
                         || cf.relocs[bl_ri].kind != RelocKind::Arm64Call26
-                        || !noreturn_panic_syms.contains(&cf.relocs[bl_ri].symbol.0)
+                        || !(noreturn_panic_syms.contains(&cf.relocs[bl_ri].symbol.0)
+                            || meta.dead_ends.contains(&(end as u32 * 4)))
                     {
                         continue;
                     }

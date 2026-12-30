@@ -847,6 +847,7 @@ fn cached_to_arm64_outline_meta(
         is_cold,
         non_code_ranges: m.non_code_ranges,
         pc_rel_targets: m.pc_rel_targets,
+        dead_ends: m.dead_ends,
         shrink_wrap: m.shrink_wrap.map(|sw| wz_arm64::unwind::ShrinkWrapOffsets {
             slow_prolog_offset: sw.slow_prolog_offset,
             unframed_ranges: sw
@@ -874,6 +875,7 @@ fn arm64_to_cached_outline_meta(meta: &wz_arm64::outline::OutlineFuncMeta) -> Ca
         is_cold: meta.is_cold,
         non_code_ranges: meta.non_code_ranges.clone(),
         pc_rel_targets: meta.pc_rel_targets.clone(),
+        dead_ends: meta.dead_ends.clone(),
         shrink_wrap: meta.shrink_wrap.as_ref().map(|sw| CachedShrinkWrapOffsets {
             slow_prolog_offset: sw.slow_prolog_offset,
             unframed_ranges: sw

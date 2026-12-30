@@ -30,7 +30,7 @@ pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold
         unwinds: e.invoke_sites.iter().map(|site| (site.0, site.1, site.2.0)).collect(),
         frame_exits: e.region_exits.iter().map(|exit| exit.1.first()).collect(),
         epilogues: e.slow_epilog_spans.iter().map(|span| span.first()).collect(),
-        dead_ends: std::mem::take(&mut e.dead_ends),
+        dead_ends: e.dead_ends.clone(),
     };
     if let Some(&(entry, _)) = blocks.first() {
         let gone = e.a.merge_tails(&blocks, entry, &limits, e.noreturn_syms);

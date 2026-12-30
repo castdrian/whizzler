@@ -49,6 +49,8 @@ pub struct EmitOutput {
     pub invoke_sites: Vec<ResolvedInvokeSite>,
     /// Sorted, deduplicated byte offsets of every emitted non-`Invoke` `bl`/`blr` in `[0, code_end)`.
     pub non_invoke_call_offsets: Vec<u32>,
+    /// Byte offsets right after calls that never return and have no trap behind them.
+    pub dead_ends: Vec<u32>,
     pub epilog_offsets: Vec<u32>,
     pub prolog_setup_nops: usize,
     pub inst_offsets: Vec<(u32, u32)>,
@@ -111,7 +113,6 @@ struct Emitter<'a> {
     last_trap_imm: Option<u16>,
     last_was_call: bool,
     last_call_end: u32,
-    last_call_ends_function: bool,
     last_code_block: usize,
     has_jump_table: bool,
     /// Cached `x17 == base_gpr + base_off` valid within the current basic block until any
@@ -573,7 +574,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         opt_cache_enabled: true,
         min_opt_offset: min_bytes,
         last_trap_imm: None,
-        last_was_call: false, last_call_end: 0, last_call_ends_function: false,
+        last_was_call: false, last_call_end: 0,
         last_code_block: 0,
         has_jump_table: false,
         x17_base: None,
@@ -954,6 +955,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
     let pending_invokes = e.invoke_sites;
     let pending_seh_invokes = e.seh_invoke_labels;
     let non_invoke_call_labels = e.non_invoke_call_labels;
+    let dead_ends = e.dead_ends;
     let epilog_labels = e.epilog_labels;
     let slow_epilog_spans = e.slow_epilog_spans;
     let region_exits = e.region_exits;
@@ -990,6 +992,8 @@ pub fn emit_function_with_opt_syms_and_scratch(
         .collect();
     non_invoke_call_offsets.sort_unstable();
     non_invoke_call_offsets.dedup();
+
+    let dead_ends: Vec<u32> = dead_ends.into_iter().filter_map(|label| asm.label_offset(label)).collect();
 
     let epilog_offsets: Vec<u32> = epilog_labels
         .into_iter()
@@ -1029,6 +1033,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         asm,
         invoke_sites,
         non_invoke_call_offsets,
+        dead_ends,
         epilog_offsets,
         prolog_setup_nops,
         inst_offsets,
@@ -2407,10 +2412,6 @@ impl Emitter<'_> {
         rt_n <= b && rt_t > b
     }
 
-    fn never_returns(&self, target: &CallTgt) -> bool {
-        matches!(target, CallTgt::Sym(s) if self.noreturn_syms.is_some_and(|known| known.contains(&s.0)))
-    }
-
     fn mark_dead_end(&mut self) {
         let label = self.a.new_label();
         self.a.bind(label);
@@ -2706,7 +2707,6 @@ impl Emitter<'_> {
                     self.seh_invoke_labels.push((s_lbl, e_lbl, seh_state.unwrap()));
                 }
                 self.last_call_end = self.a.nominal_offset();
-                self.last_call_ends_function = self.format != ObjectFormat::Coff && self.never_returns(tgt);
             }
             MKind::TailCall { tgt } => {
                 self.x17_base = None;
@@ -2726,7 +2726,7 @@ impl Emitter<'_> {
                 } else {
                     self.invoke_sites.push((start_lbl, end_lbl, *unwind_ir, *unwind));
                 }
-                if self.format == ObjectFormat::Coff || !self.can_dedup_trap() || !self.vc.is_dead_return(*normal) || (b >= self.last_code_block && !self.never_returns(tgt)) {
+                if self.format == ObjectFormat::Coff || !self.can_dedup_trap() || !self.vc.is_dead_return(*normal) {
                     self.jump(b, *normal);
                 } else {
                     self.mark_dead_end();
@@ -2739,7 +2739,6 @@ impl Emitter<'_> {
                     && prev_was_call
                     && self.can_dedup_trap()
                     && self.vc.is_dead_return(*target)
-                    && (b < self.last_code_block || self.last_call_ends_function)
                 {
                     self.mark_dead_end();
                 } else {
@@ -2884,10 +2883,10 @@ impl Emitter<'_> {
                 } else if self.can_dedup_trap()
                     && (self.layout.shrink_wrap.is_none() || self.format != ObjectFormat::Coff)
                     && prev_was_call
-                    && (b < self.last_code_block || self.last_call_ends_function)
+                    && (b < self.last_code_block || self.format != ObjectFormat::Coff)
                 {
-                    // Elide dead `brk` after noreturn `bl` while LR stays strictly `< code_end`,
-                    // unless `outline` knows the callee. Only Windows looks LR itself up.
+                    // The call never returns, and unwinders look up the call itself. Only Windows looks
+                    // up the return address, which has to stay strictly `< code_end`.
                     self.mark_dead_end();
                 } else if !self.can_dedup_trap() || self.last_trap_imm != Some(*imm) {
                     self.a.emit(A64Inst::Brk { imm: *imm });
@@ -6379,7 +6378,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false, last_call_end: 0, last_call_ends_function: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6493,7 +6492,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false, last_call_end: 0, last_call_ends_function: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6745,7 +6744,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false, last_call_end: 0, last_call_ends_function: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6923,7 +6922,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false, last_call_end: 0, last_call_ends_function: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -7136,7 +7135,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false, last_call_end: 0, last_call_ends_function: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -7183,7 +7182,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false, last_call_end: 0, last_call_ends_function: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
