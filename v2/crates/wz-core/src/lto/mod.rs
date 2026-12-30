@@ -1200,11 +1200,9 @@ impl WzThinData {
             let mut plan: Vec<(usize, String)> = Vec::new();
             let mut local_keeps: Vec<String> = Vec::new();
             let mut budget_insts = 0usize;
+            let mut budget_funcs = 0usize;
 
             loop {
-                if plan.len() >= max_funcs_per_cgu || budget_insts >= max_insts_per_cgu {
-                    break;
-                }
                 let next_item = if !queue.front().is_some_and(|x| x.3)
                     && tiny_trans_popped < 64
                     && let Some(item) = tiny_transitive.pop_front()
@@ -1250,6 +1248,15 @@ impl WzThinData {
                     )
                     || src_fn_secs.contains_key(&func.id)
                 {
+                    continue;
+                }
+
+                if crate::lto_import_cost::is_smaller_than_a_call(func) {
+                    local_keeps.push(sym_name.clone());
+                    plan.push((owner_idx, sym_name));
+                    continue;
+                }
+                if budget_funcs >= max_funcs_per_cgu || budget_insts >= max_insts_per_cgu {
                     continue;
                 }
 
@@ -1346,6 +1353,7 @@ impl WzThinData {
                     }
                 }
                 budget_insts += live_insts + helper_insts;
+                budget_funcs += 1;
                 plan.push((owner_idx, sym_name));
             }
 
@@ -1741,6 +1749,52 @@ mod thin_import_budget_tests {
     use super::*;
     use wz_ir::{FunctionMeta, ModuleBuilder, Signature, TypeId};
     use wz_target::TargetSpec;
+
+    #[test]
+    fn a_function_smaller_than_a_call_needs_no_budget() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust);
+        let mut src = ModuleBuilder::new(target);
+        for name in ["abort", "copy"] {
+            let id = src.declare_function_sig(name, sig.clone());
+            let mut b = src.build_function(id);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            if name == "abort" {
+                b.trap(wz_ir::TrapCode::Abort);
+            } else {
+                let size = b.const_int(TypeId::I64, 64);
+                b.memcpy(b.param(0), b.param(0), size, 1, false);
+                b.ret(&[]);
+            }
+            b.finish();
+        }
+        let mut dst = ModuleBuilder::new(target);
+        let callees = ["abort", "copy"].map(|name| dst.declare_extern(name, sig.clone()));
+        let root = dst.declare_function_sig("caller", sig);
+        let mut b = dst.build_function(root);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        for callee in callees {
+            let _ = b.call(callee, &[b.param(0)], TypeId::VOID, None, None);
+        }
+        b.ret(&[]);
+        b.finish();
+        let modules = [src.finish(), dst.finish()];
+        let summaries =
+            modules.iter().enumerate().map(|(i, ir)| ModuleSymbolSummary::from_ir(&i.to_string(), ir)).collect();
+        let (data, funcs, sections) = (FxHashSet::default(), FxHashMap::default(), FxHashMap::default());
+        let level = OptLevel::Aggressive;
+        let budget = ThinImportBudget { max_funcs_per_cgu: 0, ..ThinImportBudget::for_opt_level(level) };
+        let plan = WzThinData::build_with_imports_budget(
+            &[],
+            summaries,
+            |i| Some((&modules[i], &data, &funcs, &sections)),
+            level,
+            budget,
+        );
+        assert_eq!(plan.import_plans[1], [(0, "abort".to_owned())]);
+    }
 
     #[test]
     fn small_reused_import_respects_target_profile_and_budget() {

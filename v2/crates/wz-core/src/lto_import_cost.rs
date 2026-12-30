@@ -36,6 +36,26 @@ pub(crate) fn collect_cold_symbols<'a>(
     cold
 }
 
+/// Whether the body of `func` takes no more room than a call to it, so that every caller gains
+/// from a copy: a function that only aborts, or one that reads a field.
+pub(crate) fn is_smaller_than_a_call(func: &Function) -> bool {
+    func.blocks.len() == 1
+        && func.block_insts(BlockId::new(0)).take(6).count() <= 5
+        && func.block_insts(BlockId::new(0)).all(|inst| {
+            matches!(
+                func.insts[inst.index()].op,
+                Opcode::ConstInt
+                    | Opcode::ConstZero
+                    | Opcode::PtrOffset
+                    | Opcode::Load
+                    | Opcode::Store
+                    | Opcode::Return
+                    | Opcode::Trap
+                    | Opcode::Unreachable
+            )
+        })
+}
+
 fn block_is_cold_for_import(
     src_ir: &Module,
     func: &Function,
