@@ -275,8 +275,8 @@ fn cold_tail_outlining_runs_at_o2_and_o3_and_skips_mono_cache_hits() {
                 .map(|c| u32::from_le_bytes(*c))
                 .collect();
             let n = ws.len();
-            assert_eq!(ws[n - 2], bl_zero, "caller must end in `bl __wz_out_0; brk #1`");
-            assert_eq!(ws[n - 1], brk_1);
+            assert_eq!(ws[n - 1], bl_zero, "caller must end in `bl __wz_out_0`");
+            assert!(!ws.contains(&brk_1));
             assert!(
                 cf.relocs
                     .iter()

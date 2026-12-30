@@ -4,9 +4,6 @@ use crate::enc::asm::Label;
 use crate::enc::asm::tail_merge::{Heat, Limits};
 
 pub(super) fn relink_jumps(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold: bool) -> bool {
-    if e.layout.shrink_wrap.is_some() {
-        return false;
-    }
     let Some((blocks, limits)) = shareable(e, skip_block, func_is_cold) else {
         return false;
     };
@@ -42,6 +39,7 @@ fn shareable(e: &Emitter<'_>, skip_block: &[bool], func_is_cold: bool) -> Option
         frame_exits: e.region_exits.iter().map(|exit| exit.1.first()).collect(),
         epilogues: e.slow_epilog_spans.iter().map(|span| span.first()).collect(),
         dead_ends: e.dead_ends.clone(),
+        landing_pads: e.invoke_sites.iter().map(|site| e.labels[site.3 as usize]).collect(),
     };
     Some((blocks, limits))
 }

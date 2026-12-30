@@ -50,6 +50,8 @@ pub struct Limits {
     pub epilogues: Vec<Label>,
     /// Bound after calls that never return and have no trap behind them.
     pub dead_ends: Vec<Label>,
+    /// Entered by the unwinder.
+    pub landing_pads: Vec<Label>,
 }
 
 /// Marks the first instruction of an epilogue that is only shared whole, and the ones after it.

@@ -31,8 +31,11 @@ impl Assembler {
         let Some(chunks) = self.chunks(blocks, limits) else {
             return false;
         };
+        let chunks = self.without_unreached(chunks, limits);
         let joined = join(&chunks, &self.links(&chunks));
-        if joined.iter().all(|j| j.next.is_none()) {
+        let whole = chunks.last().is_some_and(|c| c.end == self.items.len())
+            && chunks.windows(2).all(|pair| pair[0].end == pair[1].start);
+        if whole && joined.iter().all(|j| j.next.is_none()) {
             return false;
         }
         self.reorder(&chunks, &joined);
@@ -44,6 +47,8 @@ impl Assembler {
         let dead_ends: FxHashSet<Label> = limits.dead_ends.iter().copied().collect();
         let mut opens: FxHashSet<Label> = heats.keys().copied().collect();
         opens.extend(limits.unwinds.iter().map(|site| site.0));
+        opens.extend(limits.frame_exits.iter().chain(&limits.epilogues));
+        let frame_exits: FxHashSet<Label> = limits.frame_exits.iter().copied().collect();
         let referenced = self.referenced_labels();
         let opens = |label: &Label| referenced[label.index() as usize] || opens.contains(label);
         let items = &self.items;
@@ -78,13 +83,35 @@ impl Assembler {
             items[start..end]
                 .iter()
                 .filter_map(|item| match item {
+                    Item::Bind(label) if frame_exits.contains(label) => Some(Heat::Apart),
                     Item::Bind(label) => heats.get(label).copied(),
                     _ => None,
                 })
-                .min()
+                .min_by_key(|&heat| (heat != Heat::Apart, heat))
                 .unwrap_or(Heat::Cold)
         };
         Some(chunks.iter().map(|c| Chunk { start: c.0, end: c.1, heat: heat(c) }).collect())
+    }
+
+    /// Leaves out code that nothing jumps to. Its labels stay, as they may bound other code.
+    fn without_unreached(&mut self, chunks: Vec<Chunk>, limits: &Limits) -> Vec<Chunk> {
+        let mut reached = self.referenced_labels();
+        for label in &limits.landing_pads {
+            reached[label.index() as usize] = true;
+        }
+        let mut kept: Vec<Chunk> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let items = &self.items[chunk.start..chunk.end];
+            let labels = items.iter().take_while(|i| matches!(i, Item::Bind(_))).count();
+            let is_reached = items.iter().any(|i| matches!(i, Item::Bind(l) if reached[l.index() as usize]));
+            match kept.last_mut() {
+                Some(last) if !is_reached && last.end == chunk.start && labels + 1 == items.len() => {
+                    last.end += labels;
+                }
+                _ => kept.push(chunk),
+            }
+        }
+        kept
     }
 
     /// The jumps that could fall into their target, the most useful ones first.
@@ -112,7 +139,8 @@ impl Assembler {
                 links.push(Link { from, to, inverted: true });
             }
         }
-        links.retain(|link| link.from != link.to);
+        let is_apart = |c: usize| chunks[c].heat == Heat::Apart;
+        links.retain(|link| link.from != link.to && !is_apart(link.from) && !is_apart(link.to));
         links.sort_by_key(|link| {
             let (from, to) = (chunks[link.from].heat, chunks[link.to].heat);
             (from != to, from, link.inverted, link.to != link.from + 1, link.from)
@@ -131,12 +159,12 @@ impl Assembler {
     }
 
     fn reorder(&mut self, chunks: &[Chunk], joined: &[Joined]) {
-        let mut chains: Vec<(Heat, usize, usize)> = Vec::new();
+        let mut chains: Vec<(usize, usize)> = Vec::new();
         for first in (0..chunks.len()).filter(|&c| !joined[c].has_previous) {
-            let place = chain(joined, first).map(|c| (chunks[c].heat, c)).min();
-            chains.extend(place.map(|(heat, c)| (heat, c, first)));
+            let place = chain(joined, first).min_by_key(|&c| (chunks[c].heat == Heat::Cold, c));
+            chains.extend(place.map(|c| (c, first)));
         }
-        chains.sort_by_key(|&(_, place, first)| (first != 0, place));
+        chains.sort_by_key(|&(place, first)| (first != 0, place));
         for link in joined.iter().filter_map(|j| j.next).filter(|link| link.inverted) {
             self.swap_targets(&chunks[link.from]);
         }
@@ -147,7 +175,7 @@ impl Assembler {
             .collect();
         let mut old: Vec<Option<Item>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
         let anchors = std::mem::take(&mut self.debug_anchors);
-        for c in chains.iter().flat_map(|&(_, _, first)| chain(joined, first)) {
+        for c in chains.iter().flat_map(|&(_, first)| chain(joined, first)) {
             let Chunk { start, end, .. } = chunks[c];
             let from = anchors.partition_point(|a| (a.0 as usize) < start);
             let to = anchors.partition_point(|a| (a.0 as usize) < end);
@@ -304,6 +332,38 @@ mod tests {
         let blocks: Vec<_> = l.iter().map(|&l| (l, Heat::Loop)).collect();
         let back = 0x1400_0000 | 0x3FF_FFFE;
         assert_eq!(relinked(a, &blocks), Some(vec![RET, add(1), add(2), back]));
+    }
+
+    #[test]
+    fn a_trap_that_nothing_reaches_goes_away_but_a_landing_pad_stays() {
+        for is_landing_pad in [false, true] {
+            let mut a = Assembler::new();
+            let l: Vec<Label> = (0..2).map(|_| a.new_label()).collect();
+            a.bind(l[0]);
+            a.emit(A64Inst::ret());
+            a.bind(l[1]);
+            a.emit(A64Inst::Brk { imm: 1 });
+            let blocks: Vec<_> = l.iter().map(|&l| (l, Heat::Straight)).collect();
+            let landing_pads = if is_landing_pad { vec![l[1]] } else { Vec::new() };
+            let limits = Limits { landing_pads, ..Limits::default() };
+            assert_eq!(a.relink_jumps(&blocks, &limits), !is_landing_pad);
+            assert_eq!(a.finish().expect("assemble").code.len(), if is_landing_pad { 8 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn code_with_another_frame_stays_in_place() {
+        let mut a = Assembler::new();
+        let l: Vec<Label> = (0..3).map(|_| a.new_label()).collect();
+        a.bind(l[0]);
+        a.b(l[2]);
+        a.bind(l[1]);
+        step(&mut a, 2);
+        a.b(l[2]);
+        a.bind(l[2]);
+        a.emit(A64Inst::ret());
+        let blocks = [(l[0], Heat::Straight), (l[1], Heat::Apart), (l[2], Heat::Apart)];
+        assert!(!a.relink_jumps(&blocks, &Limits { landing_pads: vec![l[1]], ..Limits::default() }));
     }
 
     #[test]

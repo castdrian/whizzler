@@ -7868,7 +7868,7 @@ mod tests {
         // b2: Nop; Unreachable (collapsed into b1's Trap via trap_tail_labels!)
         push(&mut vc, MKind::Nop, false);
         push(&mut vc, MKind::Unreachable { imm: 1 }, false);
-        // b3: Call; Unreachable (trailing at code_end -> brk #1 kept)
+        // b3: Call; Unreachable (trailing at code_end -> brk #1 elided too)
         push(&mut vc, MKind::Call { tgt: CallTgt::Sym(SymRef(7)) }, true);
         push(&mut vc, MKind::Unreachable { imm: 1 }, false);
         vc.blocks.push(crate::vcode::VBlock { start: 0, end: 2, ..crate::vcode::VBlock::default() });
@@ -7911,8 +7911,8 @@ mod tests {
             let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, false, 0, OptLevel::Default).unwrap();
             let ws: Vec<u32> = em.asm.code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             let brk1 = encode(&A64Inst::Brk { imm: 1 });
-            assert_eq!(ws.iter().filter(|&&w| w == brk1).count(), 2, "expected 2 brk #1 total: {ws:#x?}");
-            assert_eq!(ws.last().copied(), Some(brk1), "trailing call; unreachable must keep brk #1");
+            assert_eq!(ws.iter().filter(|&&w| w == brk1).count(), 1, "expected 1 brk #1 total: {ws:#x?}");
+            assert_ne!(ws.last().copied(), Some(brk1), "a call that never returns ends the function");
             assert!(!ws.windows(2).any(|w| w == [brk1, brk1]), "no consecutive brk; brk allowed");
         }
     }
