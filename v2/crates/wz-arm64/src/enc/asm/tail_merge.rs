@@ -1,10 +1,11 @@
 use std::collections::hash_map::Entry;
 use std::hash::BuildHasher;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Assembler, BranchKind, Item, Label, RET_WORD, drain_anchors_to, is_brk_word, is_udf_word,
+    word_reads_nzcv, word_writes_nzcv,
 };
 use crate::enc::regs::Size;
 use crate::enc::reloc::RelocKind;
@@ -34,13 +35,26 @@ pub enum Heat {
     Loop,
     Straight,
     Cold,
+    /// Runs with another frame than most blocks, so it shares nothing.
+    Apart,
+}
+
+/// Labels that limit what blocks may share.
+#[derive(Default)]
+pub struct Limits {
+    /// Bound around calls with an unwind entry, and which entry. Only equal ones are shared.
+    pub unwinds: Vec<(Label, Label, u32)>,
+    /// Where a block leaves the frame its unwind information describes: nothing after it is shared.
+    pub frame_exits: Vec<Label>,
+    /// Bound after calls that never return and have no trap behind them.
+    pub dead_ends: Vec<Label>,
 }
 
 struct Tail {
     heat: Heat,
     falls_through: bool,
     trailing_trap: Option<usize>,
-    items: Vec<(usize, Key)>,
+    items: Vec<(usize, Key, u32)>,
 }
 
 impl Tail {
@@ -60,9 +74,10 @@ impl Assembler {
         &mut self,
         blocks: &[(Label, Heat)],
         entry: Label,
+        limits: &Limits,
         noreturn_syms: Option<&std::collections::HashSet<u32, S>>,
     ) {
-        let tails = self.collect_tails(blocks, entry, noreturn_syms);
+        let tails = self.collect_tails(blocks, entry, limits, noreturn_syms);
         let mut plan = Plan::default();
         merge_group(&tails, (0..tails.len()).collect(), 0, &mut plan);
         if !plan.dropped.is_empty() {
@@ -74,25 +89,51 @@ impl Assembler {
         &self,
         blocks: &[(Label, Heat)],
         entry: Label,
+        limits: &Limits,
         noreturn_syms: Option<&std::collections::HashSet<u32, S>>,
     ) -> Vec<Tail> {
+        let set = |labels: &[Label]| -> FxHashSet<Label> { labels.iter().copied().collect() };
+        let mut unwinds: FxHashMap<Label, u32> = FxHashMap::default();
+        for &(start, end, entry) in &limits.unwinds {
+            unwinds.insert(start, entry + 1);
+            unwinds.insert(end, 0);
+        }
+        let mut unwind = 0;
+        let frame_exits = set(&limits.frame_exits);
+        let dead_ends = set(&limits.dead_ends);
         let positions = self.label_positions();
         let referenced = self.referenced_labels();
         let block_heat: FxHashMap<Label, Heat> = blocks.iter().copied().collect();
         let mut tails = Vec::new();
-        let mut open: Vec<(usize, Key)> = Vec::new();
+        let mut open: Vec<(usize, Key, u32)> = Vec::new();
         let mut heat = Heat::Loop;
         let mut in_entry = true;
         let n = self.items.len();
         for i in 0..n {
             let item = &self.items[i];
             if let Item::Bind(label) = item {
+                if frame_exits.contains(label) {
+                    heat = Heat::Apart;
+                }
+                if dead_ends.contains(label) && open.last().is_some_and(|&(at, ..)| is_call(&self.items[at])) {
+                    tails.push(close(&mut open, Heat::Cold, false, None));
+                    continue;
+                }
+                if let Some(&entry) = unwinds.get(label) {
+                    unwind = entry;
+                    continue;
+                }
+                if heat == Heat::Apart && !block_heat.contains_key(label) {
+                    open.clear();
+                    continue;
+                }
                 let starts_block = block_heat.get(label);
                 if starts_block.is_some() || referenced[label.index() as usize] {
                     if !open.is_empty()
+                        && starts_block != Some(&Heat::Apart)
                         && let Some(position) = positions[label.index() as usize]
                     {
-                        open.push((i, Key::Jump { position }));
+                        open.push((i, Key::Jump { position }, unwind));
                         tails.push(close(&mut open, heat, true, None));
                     }
                     open.clear();
@@ -107,10 +148,10 @@ impl Assembler {
                 open.clear();
                 continue;
             };
-            if in_entry {
+            if in_entry || heat == Heat::Apart {
                 continue;
             }
-            open.push((i, key));
+            open.push((i, key, unwind));
             let trap =
                 |item: &Item| matches!(*item, Item::Word(w) if is_brk_word(w) || is_udf_word(w));
             if is_noreturn_call(item, noreturn_syms) {
@@ -215,7 +256,7 @@ impl Assembler {
 }
 
 fn close(
-    open: &mut Vec<(usize, Key)>,
+    open: &mut Vec<(usize, Key, u32)>,
     heat: Heat,
     falls_through: bool,
     trailing_trap: Option<usize>,
@@ -231,17 +272,17 @@ fn close(
 }
 
 fn merge_group(tails: &[Tail], group: Vec<usize>, depth: usize, plan: &mut Plan) -> Vec<usize> {
-    let mut order: Vec<Key> = Vec::new();
-    let mut parts: FxHashMap<Key, Vec<usize>> = FxHashMap::default();
+    let mut order: Vec<(Key, u32)> = Vec::new();
+    let mut parts: FxHashMap<(Key, u32), Vec<usize>> = FxHashMap::default();
     let mut survivors = Vec::new();
     for t in group {
-        let Some(&(_, key)) = tails[t].items.get(depth) else {
+        let Some(&(_, key, unwind)) = tails[t].items.get(depth) else {
             survivors.push(t);
             continue;
         };
-        let part = parts.entry(key).or_default();
+        let part = parts.entry((key, unwind)).or_default();
         if part.is_empty() {
-            order.push(key);
+            order.push((key, unwind));
         }
         part.push(t);
     }
@@ -252,7 +293,7 @@ fn merge_group(tails: &[Tail], group: Vec<usize>, depth: usize, plan: &mut Plan)
             continue;
         }
         let left = merge_group(tails, part, depth + 1, plan);
-        survivors.extend(share_tail(tails, left, depth + 1, key, plan));
+        survivors.extend(share_tail(tails, left, depth + 1, key.0, plan));
     }
     survivors
 }
@@ -268,7 +309,7 @@ fn share_tail(
         .iter()
         .copied()
         .min_by_key(|&t| (!tails[t].falls_through, tails[t].heat, t));
-    let Some(shared) = shared.filter(|_| can_start_tail(first)) else {
+    let Some(shared) = shared.filter(|&t| can_start_tail(first) && !needs_flags(&tails[t].items[..depth])) else {
         return group;
     };
     let shared_start = tails[shared].items[depth - 1].0;
@@ -280,19 +321,31 @@ fn share_tail(
         let tail = &tails[t];
         let as_fast = match tail.heat {
             Heat::Cold => true,
-            Heat::Straight => tails[shared].falls_through,
-            Heat::Loop => false,
+            Heat::Straight => tails[shared].falls_through || (straight_min() > 0 && tail.emitted_len(depth) >= straight_min() && matches!(tail.items[0].1, Key::Jump { .. })),
+            Heat::Loop | Heat::Apart => false,
         };
         if !as_fast || tail.emitted_len(depth) < 2 {
             survivors.push(t);
             continue;
         }
         let bound = usize::from(tail.falls_through);
-        let gone = tail.items[bound..depth].iter().map(|&(i, _)| i);
+        let gone = tail.items[bound..depth].iter().map(|&(i, ..)| i);
         plan.dropped.extend(gone.chain(tail.trailing_trap));
         plan.jump_at.push((tail.items[depth - 1].0, shared_start));
     }
     survivors
+}
+
+/// Whether a tail, given from its last instruction to its first, reads flags set before it.
+fn needs_flags(items: &[(usize, Key, u32)]) -> bool {
+    for &(_, key, _) in items.iter().rev() {
+        match key {
+            Key::Word(word) if word_reads_nzcv(word) => return true,
+            Key::Word(word) if word_writes_nzcv(word) => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn can_start_tail(key: Key) -> bool {
@@ -308,6 +361,15 @@ fn can_start_tail(key: Key) -> bool {
                 | RelocKind::TlsIePage21
         ),
         _ => true,
+    }
+}
+
+fn is_call(item: &Item) -> bool {
+    match *item {
+        Item::Reloc { kind: RelocKind::Call26, .. }
+        | Item::Branch { kind: BranchKind::Bl, .. } => true,
+        Item::Word(w) => w & 0xFFFF_FC1F == 0xD63F_0000,
+        _ => false,
     }
 }
 
@@ -380,6 +442,11 @@ fn item_key(item: &Item, positions: &[Option<usize>]) -> Option<Key> {
     }
 }
 
+fn straight_min() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("WZT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    *N
+}
+
 #[cfg(test)]
 mod tests {
     use rustc_hash::FxHashSet;
@@ -399,7 +466,7 @@ mod tests {
 
     fn words(mut a: Assembler, blocks: &[(Label, Heat)]) -> Vec<u32> {
         let noreturn: FxHashSet<u32> = [PANIC.0].into_iter().collect();
-        a.merge_tails(blocks, blocks[0].0, Some(&noreturn));
+        a.merge_tails(blocks, blocks[0].0, &Limits::default(), Some(&noreturn));
         let out = a.finish().expect("assemble");
         out.code
             .chunks_exact(4)
@@ -514,5 +581,54 @@ mod tests {
         );
         assert_eq!(code.len(), 2 + 3 + 2);
         assert!(!code.contains(&NOP));
+    }
+
+    #[test]
+    fn a_tail_never_starts_between_a_compare_and_its_use() {
+        const CMP: [u32; 2] = [0xEB02_003F, 0xEB03_003F];
+        const CSEL_LO: u32 = 0x9A84_3020;
+        let code = four_blocks(Heat::Cold, |a, arm, join| {
+            a.items.push(Item::Word(CMP[arm % 2]));
+            a.items.push(Item::Word(CSEL_LO));
+            step(a, 1);
+            step(a, 2);
+            a.b(join);
+        });
+        let selects = code.iter().filter(|&&word| word == CSEL_LO).count();
+        assert_eq!(selects, 2);
+    }
+
+    #[test]
+    fn blocks_with_another_frame_share_nothing() {
+        let code = four_blocks(Heat::Apart, different_head_same_tail);
+        assert_eq!(code.len(), 2 + 4 * 3 + 1);
+    }
+
+    #[test]
+    fn calls_with_other_landing_pads_stay_apart() {
+        for (second_pad, len) in [(7, 1 + 4 + 2), (8, 1 + 4 + 4)] {
+        let mut a = Assembler::new();
+        let labels: Vec<Label> = (0..3).map(|_| a.new_label()).collect();
+        let mut unwinds = Vec::new();
+        a.bind(labels[0]);
+        a.b_cond(crate::enc::regs::Cond::Eq, labels[2]);
+        for &block in &labels[1..] {
+            a.bind(block);
+            step(&mut a, 100 + unwinds.len() as u16);
+            step(&mut a, 1);
+            let (start, end) = a.bl_sym_span(PANIC, 0);
+            unwinds.push((start, end, if block == labels[1] { 7 } else { second_pad }));
+            a.emit(A64Inst::Brk { imm: 1 });
+        }
+        let blocks: Vec<_> = labels.iter().map(|&l| (l, Heat::Cold)).collect();
+        let limits = Limits {
+            unwinds,
+            ..Limits::default()
+        };
+        let none: Option<&FxHashSet<u32>> = None;
+        a.merge_tails(&blocks, labels[0], &limits, none);
+        let code = a.finish().expect("assemble").code;
+        assert_eq!(code.len() / 4, len);
+        }
     }
 }

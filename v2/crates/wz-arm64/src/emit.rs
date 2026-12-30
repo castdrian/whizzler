@@ -92,6 +92,8 @@ struct Emitter<'a> {
     next_emitted: Vec<Option<usize>>,
     invoke_sites: Vec<(Label, Label, BlockId, MBlock)>,
     non_invoke_call_labels: Vec<Label>,
+    /// Bound after calls that never return, where the trap was left out.
+    dead_ends: Vec<Label>,
     epilog_labels: Vec<Label>,
     slow_epilog_spans: Vec<emit_shrink_wrap::Span>,
     /// Block and instructions of every frame teardown that does not end the function.
@@ -108,6 +110,7 @@ struct Emitter<'a> {
     min_opt_offset: u32,
     last_trap_imm: Option<u16>,
     last_was_call: bool,
+    last_call_end: u32,
     last_code_block: usize,
     has_jump_table: bool,
     /// Cached `x17 == base_gpr + base_off` valid within the current basic block until any
@@ -554,6 +557,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         next_emitted,
         invoke_sites: Vec::new(),
         non_invoke_call_labels: Vec::new(),
+        dead_ends: Vec::new(),
         epilog_labels: Vec::new(),
         slow_epilog_spans: Vec::new(),
         region_exits: Vec::new(),
@@ -568,7 +572,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         opt_cache_enabled: true,
         min_opt_offset: min_bytes,
         last_trap_imm: None,
-        last_was_call: false,
+        last_was_call: false, last_call_end: 0,
         last_code_block: 0,
         has_jump_table: false,
         x17_base: None,
@@ -976,6 +980,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 unwind_ir,
             }
         })
+        .filter(|site| site.length > 0)
         .collect();
 
     let mut non_invoke_call_offsets: Vec<u32> = non_invoke_call_labels
@@ -2401,6 +2406,12 @@ impl Emitter<'_> {
         rt_n <= b && rt_t > b
     }
 
+    fn mark_dead_end(&mut self) {
+        let label = self.a.new_label();
+        self.a.bind(label);
+        self.dead_ends.push(label);
+    }
+
     fn jump(&mut self, b: usize, target: u32) {
         if !self.next_is(b, target) {
             self.a.b(self.labels[target as usize]);
@@ -2419,8 +2430,7 @@ impl Emitter<'_> {
         preserve_cache_on_term: bool,
     ) -> Result<(), CodegenError> {
         let vi = &self.vc.insts[i];
-        let prev_was_call = self.last_was_call;
-        self.last_was_call = false;
+        let prev_was_call = self.last_was_call && self.last_call_end == self.a.nominal_offset();
         let keep_imm_cache = matches!(
             &vi.kind,
             MKind::Real(_)
@@ -2690,6 +2700,7 @@ impl Emitter<'_> {
                 if let Some((s_lbl, e_lbl)) = crate::emit_win::emit_call_with_optional_seh_span(&mut self.a, *tgt, reg_tgt, seh_state.is_some()) {
                     self.seh_invoke_labels.push((s_lbl, e_lbl, seh_state.unwrap()));
                 }
+                self.last_call_end = self.a.nominal_offset();
             }
             MKind::TailCall { tgt } => {
                 self.x17_base = None;
@@ -2711,6 +2722,8 @@ impl Emitter<'_> {
                 }
                 if self.format == ObjectFormat::Coff || !self.can_dedup_trap() || b >= self.last_code_block || !self.vc.is_dead_return(*normal) {
                     self.jump(b, *normal);
+                } else {
+                    self.mark_dead_end();
                 }
             }
             MKind::Ret => self.epilogue(b),
@@ -2859,6 +2872,7 @@ impl Emitter<'_> {
                     && b < self.last_code_block
                 {
                     // Elide dead `brk` after noreturn `bl` while LR stays strictly `< code_end`.
+                    self.mark_dead_end();
                 } else if !self.can_dedup_trap() || self.last_trap_imm != Some(*imm) {
                     self.a.emit(A64Inst::Brk { imm: *imm });
                     self.last_trap_imm = Some(*imm);
@@ -6334,6 +6348,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6348,7 +6363,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6447,6 +6462,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6461,7 +6477,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6698,6 +6714,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6712,7 +6729,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -6875,6 +6892,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6889,7 +6907,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -7087,6 +7105,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -7101,7 +7120,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,
@@ -7133,6 +7152,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
+            dead_ends: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -7147,7 +7167,7 @@ mod tests {
             opt_cache_enabled: true,
             min_opt_offset: 0,
             last_trap_imm: None,
-            last_was_call: false,
+            last_was_call: false, last_call_end: 0,
             last_code_block: 0,
             has_jump_table: false,
             x17_base: None,

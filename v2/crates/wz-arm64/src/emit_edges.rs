@@ -1,23 +1,22 @@
 //! Cache state on single-predecessor forward edges.
 use super::Emitter;
-use crate::enc::asm::tail_merge::Heat;
+use crate::enc::asm::tail_merge::{Heat, Limits};
 
 pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold: bool) {
-    if e.layout.shrink_wrap.is_some()
-        || !e.invoke_sites.is_empty()
-        || !e.seh_invoke_labels.is_empty()
-        || e.has_inline_asm
-        || e.vc.record_block_offsets
-    {
+    if !e.seh_invoke_labels.is_empty() || e.has_inline_asm || e.vc.record_block_offsets {
         return;
     }
+    let wrap = e.layout.shrink_wrap.as_ref();
     let blocks: Vec<_> = skip_block
         .iter()
         .enumerate()
         .filter(|&(_, &skipped)| !skipped)
         .map(|(b, _)| {
             let block = &e.vc.blocks[b];
-            let heat = if func_is_cold || block.cold {
+            let apart = wrap.is_some_and(|w| !w.framed[b] || w.slow_bb as usize == b);
+            let heat = if apart {
+                Heat::Apart
+            } else if func_is_cold || block.cold {
                 Heat::Cold
             } else if block.loop_depth > 0 {
                 Heat::Loop
@@ -27,8 +26,13 @@ pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold
             (e.labels[b], heat)
         })
         .collect();
+    let limits = Limits {
+        unwinds: e.invoke_sites.iter().map(|site| (site.0, site.1, site.3)).collect(),
+        frame_exits: if wrap.is_some() { e.epilog_labels.clone() } else { Vec::new() },
+        dead_ends: std::mem::take(&mut e.dead_ends),
+    };
     if let Some(&(entry, _)) = blocks.first() {
-        e.a.merge_tails(&blocks, entry, e.noreturn_syms);
+        e.a.merge_tails(&blocks, entry, &limits, e.noreturn_syms);
     }
 }
 
