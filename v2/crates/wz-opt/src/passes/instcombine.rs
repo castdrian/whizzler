@@ -7,6 +7,7 @@ use wz_ir::{
     ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
+use crate::passes::niche_tag::Question;
 use crate::passes::util::{
     const_int_of, for_each_inst_value_use, insert_const_int_before, mask_bits,
     match_immutable_rodata_identity_byte_load, read_immutable_rodata_le,
@@ -4069,6 +4070,22 @@ fn try_combine_inst(
             {
                 return Some(act);
             }
+            if let Some((c, _)) = const_int_of(func, b)
+                && !matches!(pred, ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge)
+                && let Some(question) = super::niche_tag::compare(
+                    func,
+                    a,
+                    c,
+                    |x, y| eval_icmp(pred, x, y, bits),
+                    matches!(pred, ICmpPred::Eq | ICmpPred::Ne),
+                )
+            {
+                return Some(match question {
+                    Question::Number(lhs) => Action::RewriteICmpConst { pred, lhs, rhs_const: c, op_ty },
+                    Question::Is(holds) => Action::ReplaceWithValue(holds),
+                    Question::IsNot(holds) => Action::RewriteUnary { op: Opcode::Not, src: holds },
+                });
+            }
             // Fold relational `ICmp(pred, Select(cond, tv, fv), C)` when both arms resolve
             // against `C` via constants or `KnownBits` (e.g. `select cond, -1, (zext b) <s 0 -> cond`).
             if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
@@ -6246,9 +6263,16 @@ fn try_fold_three_way_cmp_zero(
     if def.op != Opcode::Select {
         return None;
     }
-    let (cand_a, cand_b, is_signed) = collect_ord_candidate(func, ord_v, 3)?;
+    let against_one = super::order_against_one::order_against_one(func, ord_v);
+    let (cand_a, cand_b, is_signed) = match against_one {
+        Some((x, one)) => (x, one, false),
+        None => collect_ord_candidate(func, ord_v, 3)?,
+    };
     let neg_one = mask_bits(!0u128, w);
-    let tri = eval_ord_expr(func, ord_v, w, neg_one, (cand_a, cand_b, is_signed), 3)?;
+    let tri = match against_one {
+        Some(_) => [-1, 0, 1],
+        None => eval_ord_expr(func, ord_v, w, neg_one, (cand_a, cand_b, is_signed), 3)?,
+    };
     let (lhs, rhs) = if tri == [-1, 0, 1] {
         (cand_a, cand_b)
     } else if tri == [1, 0, -1] {
@@ -7723,6 +7747,8 @@ fn replace_all_uses_safe(func: &mut Function, old: ValueId, new_val: ValueId) {
 
 #[cfg(test)]
 mod tests {
+    mod three_way_order;
+
     use wz_ir::{
         CallingConv, DataSection, ICmpPred, InstFlags, InterpConfig, InterpValue, Linkage,
         ModuleBuilder, TargetSpec, TypeId, ValueRange,
@@ -9201,116 +9227,6 @@ mod tests {
                     !has_icmp, expect_const,
                     "unexpected const/narrow fold result for {pred:?} {c_val} swap={swap}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn instcombine_folds_three_way_ord_cmp_zero() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
-        let test_vals: &[u32] = &[0, 1, 2, 0x7fff_ffff, 0x8000_0000, u32::MAX];
-
-        for &(signed, ord_style) in &[
-            (false, 0u8),
-            (false, 1),
-            (false, 2),
-            (true, 0),
-            (true, 1),
-            (true, 2),
-        ] {
-            for &cmp_pred in &[
-                ICmpPred::Eq,
-                ICmpPred::Ne,
-                ICmpPred::Slt,
-                ICmpPred::Sle,
-                ICmpPred::Sgt,
-                ICmpPred::Sge,
-            ] {
-                for &swap_zero in &[false, true] {
-                    let mut mb = ModuleBuilder::new(target);
-                    let fid = mb.declare_function(
-                        "ord_cmp_zero",
-                        vec![TypeId::I32, TypeId::I32],
-                        vec![TypeId::I1],
-                        CallingConv::Rust,
-                    );
-                    {
-                        let mut fb = mb.build_function(fid);
-                        let bb0 = fb.create_block();
-                        fb.switch_to_block(bb0);
-                        let a = fb.param(0);
-                        let b = fb.param(1);
-                        let neg1 = fb.const_int(TypeId::I8, 0xff);
-                        let zero8 = fb.const_int(TypeId::I8, 0);
-                        let pos1 = fb.const_int(TypeId::I8, 1);
-                        let lt_p = if signed { ICmpPred::Slt } else { ICmpPred::Ult };
-                        let gt_p = if signed { ICmpPred::Sgt } else { ICmpPred::Ugt };
-                        let ord = match ord_style {
-                            // Rust's exact Ord::cmp lowering: Select(lt, -1, ZExt(ne))
-                            0 => {
-                                let clt = fb.icmp(lt_p, a, b);
-                                let cne = fb.icmp(ICmpPred::Ne, a, b);
-                                let zne = fb.cast(Opcode::ZExt, cne, TypeId::I8);
-                                fb.select(clt, neg1, zne)
-                            }
-                            // Swapped operand ordering: Select(b < a, -1, ZExt(a != b)) -> cmp(b, a)
-                            1 => {
-                                let cgt = fb.icmp(lt_p, b, a);
-                                let cne = fb.icmp(ICmpPred::Ne, a, b);
-                                let zne = fb.cast(Opcode::ZExt, cne, TypeId::I8);
-                                fb.select(cgt, neg1, zne)
-                            }
-                            // Nested Select: Select(eq, 0, Select(gt, 1, -1))
-                            _ => {
-                                let ceq = fb.icmp(ICmpPred::Eq, a, b);
-                                let cgt = fb.icmp(gt_p, a, b);
-                                let inner = fb.select(cgt, pos1, neg1);
-                                fb.select(ceq, zero8, inner)
-                            }
-                        };
-                        let ord64 = fb.cast(Opcode::SExt, ord, TypeId::I64);
-                        let z64 = fb.const_int(TypeId::I64, 0);
-                        let res = if swap_zero {
-                            fb.icmp(cmp_pred, z64, ord64)
-                        } else {
-                            fb.icmp(cmp_pred, ord64, z64)
-                        };
-                        fb.ret(&[res]);
-                        fb.finish();
-                    }
-                    let module = mb.finish();
-                    let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
-                    pipe.add_function_pass(InstCombinePass);
-                    pipe.add_function_pass(crate::passes::DseAdcePass);
-                    for &av in test_vals {
-                        for &bv in test_vals {
-                            let after = crate::fuzz::diff_check_pipeline(
-                                &module,
-                                &pipe,
-                                fid,
-                                &[
-                                    InterpValue::int(u128::from(av), 32),
-                                    InterpValue::int(u128::from(bv), 32),
-                                ],
-                                InterpConfig::default(),
-                            )
-                            .expect("three-way Ord::cmp fold must preserve semantics");
-                            wz_ir::verify_module(&after).unwrap();
-                            let f = after.defined_func(fid).unwrap();
-                            let sel_cnt = f
-                                .block_insts(BlockId::new(0))
-                                .filter(|&iid| f.insts[iid.index()].op == Opcode::Select)
-                                .count();
-                            assert_eq!(sel_cnt, 0, "3-way Select chain must fold away completely");
-                            let icmp_cnt = f
-                                .block_insts(BlockId::new(0))
-                                .filter(|&iid| f.insts[iid.index()].op == Opcode::ICmp)
-                                .count();
-                            assert_eq!(icmp_cnt, 1, "3-way cmp must collapse to a single ICmp");
-                        }
-                    }
-                }
             }
         }
     }
