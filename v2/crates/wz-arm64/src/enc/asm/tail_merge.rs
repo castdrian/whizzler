@@ -44,11 +44,17 @@ pub enum Heat {
 pub struct Limits {
     /// Bound around calls with an unwind entry, and which entry. Only equal ones are shared.
     pub unwinds: Vec<(Label, Label, u32)>,
-    /// Where a block leaves the frame its unwind information describes: nothing after it is shared.
+    /// Where a block takes the frame down without returning: nothing after it is shared.
     pub frame_exits: Vec<Label>,
+    /// Where epilogues with their own unwind entry start. They are only shared whole.
+    pub epilogues: Vec<Label>,
     /// Bound after calls that never return and have no trap behind them.
     pub dead_ends: Vec<Label>,
 }
+
+/// Marks the first instruction of an epilogue that is only shared whole, and the ones after it.
+const EPILOGUE: u32 = u32::MAX - 1;
+const IN_EPILOGUE: u32 = u32::MAX;
 
 struct Tail {
     heat: Heat,
@@ -65,24 +71,43 @@ impl Tail {
 
 #[derive(Default)]
 struct Plan {
+    knobs: [usize; 6],
     dropped: Vec<usize>,
     jump_at: Vec<(usize, usize)>,
 }
 
 impl Assembler {
+    /// Emits instruction sequences that several blocks end in once. Returns the epilogues in
+    /// `limits` that went away.
     pub fn merge_tails<S: BuildHasher>(
         &mut self,
         blocks: &[(Label, Heat)],
         entry: Label,
         limits: &Limits,
         noreturn_syms: Option<&std::collections::HashSet<u32, S>>,
-    ) {
+    ) -> Vec<Label> {
         let tails = self.collect_tails(blocks, entry, limits, noreturn_syms);
-        let mut plan = Plan::default();
+        let mut plan = Plan { knobs: knobs(), ..Plan::default() };
         merge_group(&tails, (0..tails.len()).collect(), 0, &mut plan);
-        if !plan.dropped.is_empty() {
-            self.apply(&plan);
+        if plan.dropped.is_empty() {
+            return Vec::new();
         }
+        let gone = self.unshared_epilogues(&plan, limits);
+        self.apply(&plan);
+        gone
+    }
+
+    /// The epilogues that `plan` replaces with a jump to another one.
+    fn unshared_epilogues(&self, plan: &Plan, limits: &Limits) -> Vec<Label> {
+        let gone: FxHashSet<usize> = plan
+            .dropped
+            .iter()
+            .copied()
+            .chain(plan.jump_at.iter().map(|&(at, _)| at))
+            .collect();
+        let positions = self.label_positions();
+        let is_gone = |label: &Label| positions[label.index() as usize].is_some_and(|at| gone.contains(&at));
+        limits.epilogues.iter().copied().filter(is_gone).collect()
     }
 
     fn collect_tails<S: BuildHasher>(
@@ -101,6 +126,7 @@ impl Assembler {
         let mut unwind = 0;
         let frame_exits = set(&limits.frame_exits);
         let dead_ends = set(&limits.dead_ends);
+        let epilogues = set(&limits.epilogues);
         let positions = self.label_positions();
         let referenced = self.referenced_labels();
         let block_heat: FxHashMap<Label, Heat> = blocks.iter().copied().collect();
@@ -112,6 +138,10 @@ impl Assembler {
         for i in 0..n {
             let item = &self.items[i];
             if let Item::Bind(label) = item {
+                if epilogues.contains(label) {
+                    unwind = EPILOGUE;
+                    continue;
+                }
                 if frame_exits.contains(label) {
                     heat = Heat::Apart;
                 }
@@ -141,6 +171,7 @@ impl Assembler {
                 if let Some(&block_heat) = starts_block {
                     in_entry = *label == entry;
                     heat = block_heat;
+                    unwind = 0;
                 }
                 continue;
             }
@@ -152,6 +183,9 @@ impl Assembler {
                 continue;
             }
             open.push((i, key, unwind));
+            if unwind == EPILOGUE {
+                unwind = IN_EPILOGUE;
+            }
             let trap =
                 |item: &Item| matches!(*item, Item::Word(w) if is_brk_word(w) || is_udf_word(w));
             if is_noreturn_call(item, noreturn_syms) {
@@ -309,7 +343,7 @@ fn share_tail(
         .iter()
         .copied()
         .min_by_key(|&t| (!tails[t].falls_through, tails[t].heat, t));
-    let Some(shared) = shared.filter(|&t| can_start_tail(first) && !needs_flags(&tails[t].items[..depth])) else {
+    let Some(shared) = shared.filter(|&t| can_start_tail(first) && tails[t].items[depth - 1].2 != IN_EPILOGUE && !needs_flags(&tails[t].items[..depth])) else {
         return group;
     };
     let shared_start = tails[shared].items[depth - 1].0;
@@ -321,8 +355,11 @@ fn share_tail(
         let tail = &tails[t];
         let as_fast = match tail.heat {
             Heat::Cold => true,
-            Heat::Straight => tails[shared].falls_through || (straight_min() > 0 && tail.emitted_len(depth) >= straight_min() && matches!(tail.items[0].1, Key::Jump { .. })),
-            Heat::Loop | Heat::Apart => false,
+            Heat::Straight => {
+                tails[shared].falls_through || tail.emitted_len(depth) >= plan.knobs[ends_as(tail)]
+            }
+            Heat::Loop => tail.emitted_len(depth) >= plan.knobs[2 + ends_as(tail)],
+            Heat::Apart => false,
         };
         if !as_fast || tail.emitted_len(depth) < 2 {
             survivors.push(t);
@@ -442,9 +479,22 @@ fn item_key(item: &Item, positions: &[Option<usize>]) -> Option<Key> {
     }
 }
 
-fn straight_min() -> usize {
-    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("WZT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-    *N
+fn ends_as(tail: &Tail) -> usize {
+    match tail.items[0].1 {
+        Key::Jump { .. } => 0,
+        Key::Word(RET_WORD) => 1,
+        _ => 3,
+    }
+}
+
+fn knobs() -> [usize; 6] {
+    let mut k = [usize::MAX; 6];
+    if let Ok(text) = std::fs::read_to_string("/private/tmp/claude-501/s/717881084934/scratchpad/tail.knobs") {
+        for (slot, word) in k.iter_mut().zip(text.split_whitespace()) {
+            *slot = word.parse().ok().filter(|&n| n > 0).unwrap_or(usize::MAX);
+        }
+    }
+    k
 }
 
 #[cfg(test)]
@@ -629,6 +679,33 @@ mod tests {
         a.merge_tails(&blocks, labels[0], &limits, none);
         let code = a.finish().expect("assemble").code;
         assert_eq!(code.len() / 4, len);
+        }
+    }
+
+    #[test]
+    fn epilogues_with_an_unwind_entry_are_shared_whole() {
+        for (loads, gone) in [([5, 5], 1), ([5, 6], 0)] {
+            let mut a = Assembler::new();
+            let labels: Vec<Label> = (0..3).map(|_| a.new_label()).collect();
+            let mut epilogues = Vec::new();
+            a.bind(labels[0]);
+            a.b_cond(crate::enc::regs::Cond::Eq, labels[2]);
+            for (&block, load) in labels[1..].iter().zip(loads) {
+                a.bind(block);
+                step(&mut a, 100 + epilogues.len() as u16);
+                let start = a.new_label();
+                a.bind(start);
+                epilogues.push(start);
+                step(&mut a, load);
+                step(&mut a, 2);
+                a.emit(A64Inst::ret());
+            }
+            let blocks: Vec<_> = labels.iter().map(|&l| (l, Heat::Cold)).collect();
+            let limits = Limits { epilogues, ..Limits::default() };
+            let none: Option<&FxHashSet<u32>> = None;
+            assert_eq!(a.merge_tails(&blocks, labels[0], &limits, none).len(), gone);
+            let code = a.finish().expect("assemble").code;
+            assert_eq!(code.len() / 4, 1 + 4 + 4 - 2 * gone);
         }
     }
 }

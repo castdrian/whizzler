@@ -27,12 +27,14 @@ pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold
         })
         .collect();
     let limits = Limits {
-        unwinds: e.invoke_sites.iter().map(|site| (site.0, site.1, site.3)).collect(),
-        frame_exits: if wrap.is_some() { e.epilog_labels.clone() } else { Vec::new() },
+        unwinds: e.invoke_sites.iter().map(|site| (site.0, site.1, site.2.0)).collect(),
+        frame_exits: e.region_exits.iter().map(|exit| exit.1.first()).collect(),
+        epilogues: e.slow_epilog_spans.iter().map(|span| span.first()).collect(),
         dead_ends: std::mem::take(&mut e.dead_ends),
     };
     if let Some(&(entry, _)) = blocks.first() {
-        e.a.merge_tails(&blocks, entry, &limits, e.noreturn_syms);
+        let gone = e.a.merge_tails(&blocks, entry, &limits, e.noreturn_syms);
+        e.slow_epilog_spans.retain(|span| !gone.contains(&span.first()));
     }
 }
 

@@ -1220,7 +1220,7 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
             }
         }
 
-        // --- 2. Interior cold/noreturn panic discovery (`end < n`) ---
+        // --- 2. Interior and trapless trailing cold/noreturn panic discovery ---
         // Recognizes both:
         //  (a) `...; bl sym; brk/udf` (`emit_brk = true`, replaced by `bl __wz_out_N; brk #1`),
         //  (b) `...; bl <noreturn_panic_sym>` without trailing trap (`emit_brk = false`,
@@ -1264,11 +1264,12 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                 .max(max_pc_rel_target_after_cut)
                 .max(last_unrelocated_pc_rel_cut)
                 .max(1);
-            for end in (2..n).rev() {
+            for end in (2..=n).rev() {
                 if end <= interior_min_cut {
                     break;
                 }
-                let (bl_idx, has_trailing_trap, min_len) = if end >= MIN_FRAMED_BL_TAIL_INSTS
+                let (bl_idx, has_trailing_trap, min_len) = if end < n
+                    && end >= MIN_FRAMED_BL_TAIL_INSTS
                     && is_noreturn_trap(words[end - 1])
                     && is_bl(words[end - 2])
                     && !has_incoming_branch[end - 1]
@@ -1276,7 +1277,7 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
                 {
                     (end - 2, true, MIN_FRAMED_BL_TAIL_INSTS)
                 } else if is_bl(words[end - 1])
-                    && (!is_noreturn_trap(words[end]) || has_incoming_branch[end])
+                    && (end == n || !is_noreturn_trap(words[end]) || has_incoming_branch[end])
                 {
                     let Some(bl_ri) = reloc_by_word[end - 1] else {
                         continue;
@@ -1530,7 +1531,7 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
             && code_end_bytes == cf.bytes.len()
             && !meta.has_shrink_wrap
         {
-            let (cut, _end, sym, framed_bl, _emit_brk) = edits[0];
+            let (cut, _end, sym, framed_bl, emit_brk) = edits[0];
             let cut_byte = (cut * 4) as u32;
             let site_reloc_kind = if framed_bl {
                 RelocKind::Arm64Call26
@@ -1540,7 +1541,9 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
             cf.bytes.truncate(cut * 4);
             if framed_bl {
                 cf.bytes.extend_from_slice(&bl_word.to_le_bytes());
-                cf.bytes.extend_from_slice(&brk_word.to_le_bytes());
+                if emit_brk {
+                    cf.bytes.extend_from_slice(&brk_word.to_le_bytes());
+                }
             } else {
                 cf.bytes.extend_from_slice(&b_word.to_le_bytes());
             }

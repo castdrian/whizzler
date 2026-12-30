@@ -13,6 +13,10 @@ pub(super) struct Span {
 }
 
 impl Span {
+    pub(super) fn first(self) -> Label {
+        self.start
+    }
+
     /// Byte range of the instructions. Padding inserted later to align a loop header may
     /// separate them from the label bound right after them, so `len` bounds the range.
     pub(super) fn resolve(self, asm: &AsmOutput) -> Option<(u32, u32)> {

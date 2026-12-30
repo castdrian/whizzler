@@ -31,7 +31,7 @@ impl WzCodegenCx<'_> {
         let instance = Instance::mono(self.tcx, def_id);
         let name = self.normalize_symbol_name(self.tcx.symbol_name(instance).name);
         let (align, _) = self.static_align_and_writable(def_id, None);
-        let size = self.data_layout().pointer_size().bytes() as usize;
+        let size = self.tcx.data_layout.pointer_size().bytes() as usize;
         let state = &mut *self.state.borrow_mut();
         let module = &mut state.module;
         let symbol = *state.data_by_name.entry(name.to_owned()).or_insert_with(|| {

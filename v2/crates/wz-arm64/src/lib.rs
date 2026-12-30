@@ -610,8 +610,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
                     | IrLinkage::LinkOnceOdr
                     | IrLinkage::Common
                     | IrLinkage::AvailableExternally
-            ) && is_known_noreturn_panic_symbol(&f.name)
-                && !f
+            ) && !f
                     .insts
                     .iter()
                     .any(|i| matches!(i.op, wz_ir::Opcode::Return | wz_ir::Opcode::TailCall))
