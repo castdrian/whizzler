@@ -1468,12 +1468,8 @@ impl OptPipeline {
         pipe.add_module_then_cleanup(
             InlinePass,
             vec![
-                Box::new(SroaMem2RegPass),
-                Box::new(InstCombinePass),
-                Box::new(GvnPass),
-                Box::new(SccpPass),
-                Box::new(CfgSimplifyPass),
-                Box::new(DseAdcePass),
+                Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(GvnPass),
+                Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
             ],
         );
         pipe.add_module_pass(InvokeToCallPass);
@@ -1638,6 +1634,8 @@ impl OptPipeline {
                 vec![Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
         }
+        pipe.add_function_then_cleanup(crate::passes::known_branch::KnownBranchPass, vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass)]);
+        pipe.add_function_then_cleanup(crate::passes::known_select::KnownSelectPass, vec![Box::new(InstCombinePass), Box::new(DseAdcePass)]);
         pipe.add_function_pass(ReassocPass);
         pipe.add_function_pass(GvnPass);
         if matches!(level, OptLevel::Aggressive) {
@@ -1755,10 +1753,7 @@ impl OptPipeline {
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
-            pipe.add_module_then_cleanup(
-                crate::passes::FramelessFastPathSplitPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_module_then_cleanup(crate::passes::FramelessFastPathSplitPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(
                 NarrowLoopArrayPass,
                 vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1783,6 +1778,8 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(crate::passes::hoist_2d_row_ptrs::Hoist2dRowPtrsPass, vec![Box::new(GvnPass), Box::new(DseAdcePass)]);
             if target.arch == Arch::X86_64 { pipe.add_module_pass(crate::passes::multiversion_post_fp::MultiversionX86PostFpPass); }
         }
+        pipe.add_function_then_cleanup(crate::passes::known_branch::KnownBranchPass, vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass)]);
+        pipe.add_function_then_cleanup(crate::passes::known_select::KnownSelectPass, vec![Box::new(InstCombinePass), Box::new(DseAdcePass)]);
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) { pipe.add_module_pass(FastTailDispatchPass); }
         // Collapse newly nounwind invokes before merging drop glue.
         pipe.add_module_pass(InvokeToCallPass);
