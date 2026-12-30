@@ -96,6 +96,7 @@ struct Emitter<'a> {
     non_invoke_call_labels: Vec<Label>,
     /// Bound after calls that never return, where the trap was left out.
     dead_ends: Vec<Label>,
+    dead_returns: Vec<bool>,
     epilog_labels: Vec<Label>,
     slow_epilog_spans: Vec<emit_shrink_wrap::Span>,
     /// Block and instructions of every frame teardown that does not end the function.
@@ -559,7 +560,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         next_emitted,
         invoke_sites: Vec::new(),
         non_invoke_call_labels: Vec::new(),
-        dead_ends: Vec::new(),
+        dead_ends: Vec::new(), dead_returns: Vec::new(),
         epilog_labels: Vec::new(),
         slow_epilog_spans: Vec::new(),
         region_exits: Vec::new(),
@@ -627,6 +628,10 @@ pub fn emit_function_with_opt_syms_and_scratch(
             } else {
                 None
             };
+            if single_trap.is_some() && matches!(l.vcode.insts[blk.end as usize - 1].kind, MKind::Unreachable { .. }) {
+                e.dead_returns.resize(nb, false);
+                e.dead_returns[b] = true;
+            }
             if let Some(imm) = single_trap
                 && let Some((target_b, prev_imm)) = prev_trap
                 && prev_imm == imm
@@ -835,6 +840,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
             if i + 1 == blk.end
                 && let Some(t_lbl) = trap_tail_labels[b]
             {
+                if e.follows_dead_call(&l.vcode.insts[i as usize].kind) {
+                    e.mark_dead_end();
+                }
                 e.a.bind(t_lbl);
                 e.last_trap_imm = None;
                 e.last_was_call = false;
@@ -2416,6 +2424,20 @@ impl Emitter<'_> {
         rt_n <= b && rt_t > b
     }
 
+    /// Whether block `b` only traps because the call before it never returns.
+    fn is_dead_return(&self, b: u32) -> bool {
+        let resolved = self.resolved_target.get(b as usize).map_or(b as usize, |&to| to);
+        self.vc.is_dead_return(b) || self.dead_returns.get(resolved).is_some_and(|&dead| dead)
+    }
+
+    fn follows_dead_call(&self, kind: &MKind) -> bool {
+        self.format != ObjectFormat::Coff
+            && self.last_was_call
+            && self.last_call_end == self.a.nominal_offset()
+            && self.can_dedup_trap()
+            && matches!(kind, MKind::Unreachable { .. })
+    }
+
     fn mark_dead_end(&mut self) {
         let label = self.a.new_label();
         self.a.bind(label);
@@ -2730,7 +2752,7 @@ impl Emitter<'_> {
                 } else {
                     self.invoke_sites.push((start_lbl, end_lbl, *unwind_ir, *unwind));
                 }
-                if self.format == ObjectFormat::Coff || !self.can_dedup_trap() || !self.vc.is_dead_return(*normal) {
+                if self.format == ObjectFormat::Coff || !self.can_dedup_trap() || !self.is_dead_return(*normal) {
                     self.jump(b, *normal);
                 } else {
                     self.mark_dead_end();
@@ -2742,7 +2764,7 @@ impl Emitter<'_> {
                 if self.format != ObjectFormat::Coff
                     && prev_was_call
                     && self.can_dedup_trap()
-                    && self.vc.is_dead_return(*target)
+                    && self.is_dead_return(*target)
                 {
                     self.mark_dead_end();
                 } else {
@@ -6367,7 +6389,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
-            dead_ends: Vec::new(),
+            dead_ends: Vec::new(), dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6481,7 +6503,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
-            dead_ends: Vec::new(),
+            dead_ends: Vec::new(), dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6733,7 +6755,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
-            dead_ends: Vec::new(),
+            dead_ends: Vec::new(), dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -6911,7 +6933,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
-            dead_ends: Vec::new(),
+            dead_ends: Vec::new(), dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -7124,7 +7146,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
-            dead_ends: Vec::new(),
+            dead_ends: Vec::new(), dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
@@ -7171,7 +7193,7 @@ mod tests {
             next_emitted: Vec::new(),
             invoke_sites: Vec::new(),
             non_invoke_call_labels: Vec::new(),
-            dead_ends: Vec::new(),
+            dead_ends: Vec::new(), dead_returns: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
             region_exits: Vec::new(),
