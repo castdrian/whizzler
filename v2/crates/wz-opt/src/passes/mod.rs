@@ -4,6 +4,7 @@ pub mod alloc_zeroed_fold;
 mod ascii_narrow_simd;
 mod ascii_widen_simd;
 pub mod buffer_batch;
+pub mod build_in_place;
 mod byte_chain_merge;
 pub(crate) mod byte_membership;
 pub mod byte_reductions;
