@@ -1768,6 +1768,7 @@ impl OptPipeline {
                 vec![Box::new(LoopRotatePass), Box::new(CfgSimplifyPass), Box::new(GvnPass), Box::new(DseAdcePass)],
             );
         }
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) { pipe.add_function_then_cleanup(SroaMem2RegPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]); }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) && target.arch == Arch::AArch64 { pipe.add_function_then_cleanup(crate::passes::index_bias::IndexBiasPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(DseAdcePass)]); }
         // Run SLP after cold-slot promotion and array narrowing so wide
         // stores never inhibit scalar promotion of structures like VecDeque.
