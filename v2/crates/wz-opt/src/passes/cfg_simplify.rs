@@ -209,6 +209,15 @@ impl FunctionPass for CfgSimplifyPass {
                 flags = scan_cfg_flags(func);
                 flags_dirty = false;
             }
+            if flags.has_switch && cfg.level != OptLevel::None && super::niche_tag::switch_on_numbers(func) {
+                shared_cfg = None;
+                shared_dom = None;
+                shared_val_uses.invalidate();
+                cfg_dirty = true;
+                cfg_shape_changed = true;
+                flags_dirty = true;
+                round_changed = true;
+            }
             if flags.has_switch
                 && func.blocks.len() > 2
                 && collapse_identity_switch_arms(

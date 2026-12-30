@@ -411,7 +411,12 @@ impl Lower<'_> {
         };
         let size = sz(bits);
         let ra = self.reg(a)?;
+        let moves_sign = matches!(bits, 32 | 64)
+            && self.const_int(b).is_some_and(|c| c & (u128::MAX >> (128 - bits)) == 1 << (bits - 1));
         let r = match op {
+            Opcode::Add | Opcode::Sub if moves_sign => {
+                self.logic(LogicOp::Eor, LogicImmOp::Eor, size, ra, b)?
+            }
             Opcode::Add if self.is_carry_free_logic_imm(a, b, size) => {
                 self.logic(LogicOp::Orr, LogicImmOp::Orr, size, ra, b)?
             }

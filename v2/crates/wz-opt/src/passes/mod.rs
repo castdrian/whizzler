@@ -22,6 +22,7 @@ pub(crate) mod tag_decode;
 mod tag_phis;
 mod cold_slot_promote_mixed;
 mod const_pointers;
+mod niche_tag;
 pub mod const_specialize;
 pub mod dce_dse;
 pub mod fill_memset;

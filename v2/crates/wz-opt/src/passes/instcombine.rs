@@ -7,6 +7,7 @@ use wz_ir::{
     ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
+use crate::passes::niche_tag::Question;
 use crate::passes::util::{
     const_int_of, for_each_inst_value_use, insert_const_int_before, mask_bits,
     match_immutable_rodata_identity_byte_load, read_immutable_rodata_le,
@@ -4141,6 +4142,22 @@ fn try_combine_inst(
             ) && let Some(act) = try_fold_niche_select_cmp(func, pred, a, b, bits)
             {
                 return Some(act);
+            }
+            if let Some((c, _)) = const_int_of(func, b)
+                && !matches!(pred, ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge)
+                && let Some(question) = super::niche_tag::compare(
+                    func,
+                    a,
+                    c,
+                    |x, y| eval_icmp(pred, x, y, bits),
+                    matches!(pred, ICmpPred::Eq | ICmpPred::Ne),
+                )
+            {
+                return Some(match question {
+                    Question::Number(lhs) => Action::RewriteICmpConst { pred, lhs, rhs_const: c, op_ty },
+                    Question::Is(holds) => Action::ReplaceWithValue(holds),
+                    Question::IsNot(holds) => Action::RewriteUnary { op: Opcode::Not, src: holds },
+                });
             }
             // Fold relational `ICmp(pred, Select(cond, tv, fv), C)` when both arms resolve
             // against `C` via constants or `KnownBits` (e.g. `select cond, -1, (zext b) <s 0 -> cond`).
