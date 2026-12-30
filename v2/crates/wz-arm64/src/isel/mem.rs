@@ -782,6 +782,10 @@ impl Lower<'_> {
             }
         } else if let Some((idx, k, _)) = self.match_ptr_offset_shift(self.cur_ir(), off) {
             let ridx = self.reg(idx)?;
+            if let Some(stepped) = self.step_back(rb, idx, ridx, k) {
+                self.set1(res, stepped);
+                return Ok(());
+            }
             self.real(|o| A64Inst::AddSubShifted {
                 op: AddSubOp::Add,
                 size: Size::X,
@@ -804,6 +808,9 @@ impl Lower<'_> {
                     extend: Extend::Sxtw,
                     amount: 0,
                 });
+            } else if let Some(stepped) = self.step_back(rb, off, ro, 0) {
+                self.set1(res, stepped);
+                return Ok(());
             } else if !self.is_o0
                 && rb != ro
                 && self.use_count(off) == 1
@@ -1404,14 +1411,17 @@ impl Lower<'_> {
         let rsz = if bits == 64 { Size::X } else { Size::W };
         let old = self.new_g();
         if !self.features.lse || op == AtomicRmwOp::Nand {
-            let v = self.reg(val)?;
+            let step = self.atomic_step(op, val, bits.into());
             let mut o = OpList::default();
             o.raw(Operand::EarlyClobber(old, Constraint::AnyReg));
             o.raw(Operand::Use(p, Constraint::AnyReg));
-            o.raw(Operand::Use(v, Constraint::AnyReg));
+            if step.is_none() {
+                o.raw(Operand::Use(self.reg(val)?, Constraint::AnyReg));
+            }
             self.emit(
                 MKind::AtomicRmwLlsc {
                     op,
+                    step,
                     size,
                     acquire,
                     release,

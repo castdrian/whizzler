@@ -4,7 +4,8 @@
 //! in another partition keeps its frame, its saved registers and the moves around its call. Once
 //! the partitions are one module again, such a function moves into its caller and disappears.
 use super::*;
-use crate::passes::{CfgSimplifyPass, DseAdcePass, GvnPass, InstCombinePass, SroaMem2RegPass};
+use crate::passes::const_specialize::propagate_uniform_const_params;
+use crate::passes::{CfgSimplifyPass, DseAdcePass, GvnPass, InstCombinePass, SccpPass, SroaMem2RegPass};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass};
 use wz_ir::GlobalRef;
 
@@ -17,6 +18,9 @@ const MAX_CALLER_INSTS: usize = 6_000;
 const MAX_STACK_BYTES: u64 = 256;
 /// The same limit inside a recursion, where every level pays.
 const MAX_RECURSIVE_STACK_BYTES: u64 = 32;
+
+/// How far a constant travels through functions that only pass it on.
+const MAX_CONSTANT_ROUNDS: usize = 3;
 
 /// The only call to a function.
 #[derive(Clone, Copy)]
@@ -58,6 +62,13 @@ pub fn absorb_sole_callees(module: &mut Module, cfg: &OptPipelineConfig, threads
             changed.insert(site.caller);
             moved += 1;
         }
+    }
+    for _ in 0..MAX_CONSTANT_ROUNDS {
+        let settled = propagate_uniform_const_params(module, true);
+        if settled.is_empty() {
+            break;
+        }
+        changed.extend(settled);
     }
     clean_up(module, &changed, cfg, threads)?;
     Ok(moved)
@@ -211,8 +222,8 @@ fn clean_up_caller(func: &mut Function, cfg: &OptPipelineConfig) -> Result<(), S
         func.recompute_cfg();
     }
     let mut analyses = FunctionAnalysisCache::new();
-    let passes: [&dyn FunctionPass; 6] =
-        [&SroaMem2RegPass, &InstCombinePass, &GvnPass, &CfgSimplifyPass, &InstCombinePass, &DseAdcePass];
+    let passes: [&dyn FunctionPass; 7] =
+        [&SroaMem2RegPass, &SccpPass, &InstCombinePass, &GvnPass, &CfgSimplifyPass, &InstCombinePass, &DseAdcePass];
     for pass in passes {
         let preserved = pass.run(func, None, cfg, &mut analyses)?;
         analyses.invalidate(preserved);
@@ -287,6 +298,42 @@ mod tests {
     #[test]
     fn a_function_with_one_caller_moves_into_it() {
         assert_eq!(absorbed(program()), (2, ["twice", "twice", "taken"].map(str::to_owned).to_vec()));
+    }
+
+    #[test]
+    fn a_function_learns_what_every_caller_passes() {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let mut declare = |name: &str, params: usize| {
+            mb.declare_function(name, vec![TypeId::I64; params], vec![TypeId::I64], CallingConv::Rust)
+        };
+        let [entry, scale] = [declare("entry", 1), declare("scale", 2)];
+        let mut fb = mb.build_function(scale);
+        let block = fb.create_block();
+        fb.switch_to_block(block);
+        let (value, factor) = (fb.param(0), fb.param(1));
+        let product = fb.mul(value, factor);
+        fb.ret(&[product]);
+        fb.finish();
+        let mut fb = mb.build_function(entry);
+        let block = fb.create_block();
+        fb.switch_to_block(block);
+        let mut value = fb.param(0);
+        for _ in 0..2 {
+            let factor = fb.const_int(TypeId::I64, 21);
+            value = fb.call(scale, &[value, factor], TypeId::I64, None, None).unwrap();
+        }
+        fb.ret(&[value]);
+        fb.finish();
+        let mut module = mb.finish();
+        for func in &mut module.functions {
+            func.meta.linkage = if func.id == entry { Linkage::External } else { Linkage::Internal };
+        }
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, module.target);
+        absorb_sole_callees(&mut module, &cfg, 1).unwrap();
+        verify_module(&module).unwrap();
+        let scale = module.defined_func(scale).unwrap();
+        let uses = crate::passes::util::value_use_counts(scale);
+        assert_eq!((uses[scale.params[0].index()], uses[scale.params[1].index()]), (1, 0));
     }
 
     #[test]

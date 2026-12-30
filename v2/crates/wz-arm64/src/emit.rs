@@ -952,9 +952,11 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.a.peephole_extra();
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
         if opt_level == OptLevel::Aggressive && !func_is_cold && !e.has_inline_asm {
+            if format != ObjectFormat::MachO {
             let max_lbl = (0..nb).filter(|&b| !skip_block[b]).map(|b| e.labels[b].index() as usize + 1).max().unwrap_or(0);
             let mut allow = vec![false; max_lbl]; for b in 0..nb { if !skip_block[b] { let blk = &l.vcode.blocks[b]; if !blk.cold && blk.loop_depth > 0 && blk.preds.iter().any(|&p| l.vcode.blocks[p.0 as usize].loop_depth < blk.loop_depth) { allow[e.labels[b].index() as usize] = true; } } }
-            e.a.align_hot_loop_headers_with_allow((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), Some(&allow), format != ObjectFormat::MachO);
+            e.a.align_hot_loop_headers_with_allow((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), Some(&allow), true);
+            }
             if format != ObjectFormat::Coff { e.a.repeat_short_tests((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold))); }
         }
     }
@@ -3133,6 +3135,7 @@ impl Emitter<'_> {
             }
             MKind::AtomicRmwLlsc {
                 op,
+                step,
                 size,
                 acquire,
                 release,
@@ -3140,7 +3143,7 @@ impl Emitter<'_> {
                 self.x17_base = None;
                 let old = gpr(self.op_reg(i, 0));
                 let p = gpr(self.op_reg(i, 1));
-                let v = gpr(self.op_reg(i, 2));
+                let v = if step.is_some() { X17 } else { gpr(self.op_reg(i, 2)) };
                 let rsz = if *size == MemSize::X { Size::X } else { Size::W };
                 let top = self.a.new_label();
                 self.a.bind(top);
@@ -3151,6 +3154,10 @@ impl Emitter<'_> {
                     rn: p,
                 });
                 let store_val = match op {
+                    _ if let Some((op, imm12)) = *step => {
+                        self.a.emit(A64Inst::AddSubImm { op, size: rsz, rd: X17, rn: old, imm12, lsl12: false });
+                        X17
+                    }
                     AtomicRmwOp::Xchg => v,
                     AtomicRmwOp::Add => {
                         self.a.emit(A64Inst::add_reg(AddSubOp::Add, rsz, X17, old, v));

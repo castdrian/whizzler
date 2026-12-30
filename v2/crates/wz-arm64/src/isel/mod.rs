@@ -31,6 +31,7 @@ mod simd;
 mod simd_bsl;
 mod hoist;
 mod mem_small;
+mod negation;
 mod simd_lane;
 pub(crate) mod sve;
 mod tls;

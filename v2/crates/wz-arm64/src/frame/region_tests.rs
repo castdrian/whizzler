@@ -238,7 +238,7 @@ impl Code {
 }
 
 /// Targets of the `br x16` at `pc` when it reads a jump table laid out right after it:
-/// `cmp index, #n; b.hs; adr x16, table; ldrsw x17, [x16, index]; add; br x16`.
+/// `cmp index, #n; b.hs; adr x16, table; ldr* x17, [x16, index]; add; br x16`.
 fn jump_table(words: &[u32], pc: usize) -> Option<Vec<usize>> {
     if words[pc] != 0xd61f_0200 || pc < 5 || words[pc - 3] != 0x1000_0090 {
         return None;
@@ -247,7 +247,16 @@ fn jump_table(words: &[u32], pc: usize) -> Option<Vec<usize>> {
     assert_eq!(bounds_check & 0x7fc0_001f, 0x7100_001f, "bounds check: {words:x?}");
     let entries = ((bounds_check >> 10) & 0xfff) as usize;
     let table = pc + 1;
-    let target = |entry: usize| (table as i32 + words[table + entry] as i32 / 4) as usize;
+    let bytes = |at: usize| words[table + at / 4] >> (8 * (at % 4));
+    let target = |entry: usize| {
+        let distance = match words[pc - 2] & 0xffe0_fc00 {
+            0x3860_6800 => i32::from(bytes(entry) as u8),
+            0x38a0_6800 => i32::from(bytes(entry) as i8),
+            0x78a0_7800 => i32::from(bytes(2 * entry) as i16),
+            _ => bytes(4 * entry) as i32 / 4,
+        };
+        (table as i32 + distance) as usize
+    };
     Some((0..entries).map(target).collect())
 }
 

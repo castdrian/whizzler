@@ -4,6 +4,7 @@
 pub mod cross_crate;
 mod dedup_canon;
 mod dedup_pass;
+mod direct_traps;
 pub mod extern_effects;
 mod gc;
 mod merge;
@@ -12,14 +13,17 @@ mod partition;
 pub mod rlib_scan;
 mod thin_import;
 pub mod thin_session;
+mod unwritten_statics;
 
 pub use dedup_canon::*;
 pub use dedup_pass::*;
+pub use direct_traps::*;
 pub use extern_effects::*;
 pub use gc::*;
 pub use merge::*;
 pub use partition::*;
 pub use thin_import::*;
+pub use unwritten_statics::*;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};

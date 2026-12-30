@@ -69,11 +69,14 @@ impl Tail {
     fn emitted_len(&self, depth: usize) -> usize {
         depth - usize::from(self.falls_through) + usize::from(self.trailing_trap.is_some())
     }
+
+    fn jumps_or_returns(&self) -> bool {
+        matches!(self.items[0].1, Key::Jump { .. } | Key::Word(RET_WORD))
+    }
 }
 
 #[derive(Default)]
 struct Plan {
-    knobs: [usize; 8],
     dropped: Vec<usize>,
     jump_at: Vec<(usize, usize)>,
 }
@@ -89,7 +92,7 @@ impl Assembler {
         noreturn_syms: Option<&std::collections::HashSet<u32, S>>,
     ) -> Vec<Label> {
         let tails = self.collect_tails(blocks, entry, limits, noreturn_syms);
-        let mut plan = Plan { knobs: knobs(), ..Plan::default() };
+        let mut plan = Plan::default();
         merge_group(&tails, (0..tails.len()).collect(), 0, &mut plan);
         if plan.dropped.is_empty() {
             return Vec::new();
@@ -226,7 +229,7 @@ impl Assembler {
                 Item::Branch { target, .. } | Item::PcRel { target, .. } => {
                     referenced[target.index() as usize] = true;
                 }
-                Item::JumpTable { base, targets } => {
+                Item::JumpTable { base, targets, .. } => {
                     for label in targets.iter().chain([base]) {
                         referenced[label.index() as usize] = true;
                     }
@@ -355,15 +358,12 @@ fn share_tail(
             continue;
         }
         let tail = &tails[t];
-        let as_fast = match tail.heat {
-            Heat::Cold => true,
-            Heat::Straight => {
-                tails[shared].falls_through || tail.emitted_len(depth) >= plan.knobs[ends_as(tail)]
-            }
-            Heat::Loop => tail.emitted_len(depth) >= plan.knobs[2 + ends_as(tail)],
+        let is_worth_a_jump = match tail.heat {
+            Heat::Cold | Heat::Straight => true,
+            Heat::Loop => tail.jumps_or_returns(),
             Heat::Apart => false,
         };
-        if !as_fast || tail.emitted_len(depth) < 2 {
+        if !is_worth_a_jump || tail.emitted_len(depth) < 2 {
             survivors.push(t);
             continue;
         }
@@ -481,24 +481,6 @@ fn item_key(item: &Item, positions: &[Option<usize>]) -> Option<Key> {
     }
 }
 
-fn ends_as(tail: &Tail) -> usize {
-    match tail.items[0].1 {
-        Key::Jump { .. } => 0,
-        Key::Word(RET_WORD) => 1,
-        _ => 3,
-    }
-}
-
-fn knobs() -> [usize; 8] {
-    let mut k = [usize::MAX; 8];
-    if let Ok(text) = std::fs::read_to_string("/private/tmp/claude-501/s/717881084934/scratchpad/tail.knobs") {
-        for (slot, word) in k.iter_mut().zip(text.split_whitespace()) {
-            *slot = word.parse().ok().filter(|&n| n > 0).unwrap_or(usize::MAX);
-        }
-    }
-    k
-}
-
 #[cfg(test)]
 mod tests {
     use rustc_hash::FxHashSet;
@@ -559,28 +541,10 @@ mod tests {
     }
 
     #[test]
-    fn hot_blocks_only_share_a_tail_that_falls_through() {
-        for (heat, len) in [
-            (Heat::Straight, 2 + 2 + 2 + 3 + 1),
-            (Heat::Loop, 2 + 4 + 4 + 3 + 1),
-        ] {
-            let code = four_blocks(heat, |a, arm, join| {
-                step(a, 100 + arm as u16);
-                step(a, 1);
-                step(a, 2);
-                if arm < 3 {
-                    a.b(join);
-                }
-            });
-            assert_eq!(code.len(), len);
-        }
-    }
-
-    #[test]
-    fn hot_blocks_keep_their_tails() {
+    fn hot_blocks_share_a_tail_that_ends_in_a_jump() {
         for heat in [Heat::Straight, Heat::Loop] {
             let code = four_blocks(heat, different_head_same_tail);
-            assert_eq!(code.len(), 2 + 4 * 3 + 1);
+            assert_eq!(code.len(), 2 + 4 + 2 + 2 + 1);
         }
     }
 

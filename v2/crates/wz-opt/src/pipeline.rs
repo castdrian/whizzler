@@ -1650,6 +1650,7 @@ impl OptPipeline {
                 vec![Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
         }
+        pipe.add_function_pass(crate::passes::compare_scaled::CompareScaledPass);
         pipe.add_function_pass(ReassocPass);
         pipe.add_function_pass(refold::RefoldGvnPass);
         if matches!(level, OptLevel::Aggressive) {

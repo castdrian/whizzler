@@ -18,7 +18,7 @@ use wz_target::{CallingConv, OptLevel};
 
 use crate::Tier;
 
-use crate::passes::util::{const_int_of, inst_value_uses, replace_all_uses_with};
+use crate::passes::util::{const_int_of, inst_value_uses, replace_all_uses_with, value_use_counts};
 use crate::passes::{
     CfgSimplifyPass, ConstRodataScanFoldPass, DseAdcePass, GvnPass, InstCombinePass, SccpPass,
 };
@@ -95,7 +95,7 @@ impl ModulePass for ConstSpecializePass {
         // and self-recursive pass-through), materialize that constant in place.
         let mut ipcp_changed = false;
         for _ in 0..3 {
-            let ipcp_mutated = propagate_uniform_const_params(module);
+            let ipcp_mutated = propagate_uniform_const_params(module, false);
             if ipcp_mutated.is_empty() {
                 break;
             }
@@ -892,7 +892,10 @@ enum ParamConstState {
 /// sites of a non-address-taken `Internal`/`Private` function, rewriting the callee in
 /// place with zero code duplication (for multi-caller callees or callees exceeding
 /// `MAX_CALLEE_INSTS`). Returns mutated `FuncId`s.
-fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
+///
+/// `finished` means that inlining is over, so that a function with a single caller takes its
+/// constants as well instead of waiting for the inliner.
+pub(crate) fn propagate_uniform_const_params(module: &mut Module, finished: bool) -> Vec<FuncId> {
     let addr_taken = collect_ipcp_addr_taken(module);
     let mut eligible: FxHashMap<FuncId, (usize, usize, Vec<ParamConstState>)> =
         FxHashMap::default();
@@ -1056,7 +1059,8 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
                     .is_some_and(|&p| param_forwarded_to_defined_call(callee, p))
         });
         if site_count == 0
-            || (site_count < 2
+            || (!finished
+                && site_count < 2
                 && live_insts <= MAX_CALLEE_INSTS
                 && !(has_rodata && has_small_int)
                 && !has_forwarded_int)
@@ -1064,20 +1068,25 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
             continue;
         }
         let mut uniform_args = Vec::new();
+        let uses = if finished { value_use_counts(callee) } else { Vec::new() };
         for (idx, state) in states.into_iter().enumerate() {
             let ParamConstState::Const(cval) = state else {
                 continue;
             };
+            if finished && uses[callee.params[idx].index()] == 0 {
+                continue;
+            }
             match cval {
                 SpecConstVal::Int(_, ty) => {
                     if callee.sig.params.get(idx).copied() == Some(ty)
-                        && (param_benefits_from_const(callee, callee.params[idx])
+                        && (finished && is_one_move(cval)
+                            || param_benefits_from_const(callee, callee.params[idx])
                             || param_forwarded_to_defined_call(callee, callee.params[idx]))
                     {
                         uniform_args.push((idx, cval));
                     }
                 }
-                SpecConstVal::RoData(_) if has_small_int => {
+                SpecConstVal::RoData(_) if has_small_int || finished => {
                     if callee.sig.params.get(idx).copied() == Some(TypeId::PTR)
                         && param_benefits_from_rodata_ptr(callee, callee.params[idx])
                     {
@@ -1101,6 +1110,11 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
         }
     }
     mutated
+}
+
+/// Whether the constant costs no more than passing it does.
+fn is_one_move(value: SpecConstVal) -> bool {
+    matches!(value, SpecConstVal::Int(bits, _) if bits <= 0xffff)
 }
 
 /// Inserts `ConstInt` / `AddrOfGlobal` definitions at the top of `bb0` for each

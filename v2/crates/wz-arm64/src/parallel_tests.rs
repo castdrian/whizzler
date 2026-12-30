@@ -830,7 +830,7 @@ fn cold_blocks_with_one_ending_are_emitted_once() {
     };
     for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
         assert_eq!(count_last_store(triple, true), 1);
-        assert_eq!(count_last_store(triple, false), 2);
+        assert_eq!(count_last_store(triple, false), 1);
     }
     assert_eq!(count_last_store("aarch64-pc-windows-msvc", true), 2);
 }

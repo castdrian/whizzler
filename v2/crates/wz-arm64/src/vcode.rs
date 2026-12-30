@@ -353,9 +353,11 @@ pub enum MKind {
     /// and optional dynamic byte `ops[5]` when `byte.is_none()`.
     InlineFillDyn { byte: Option<u8> },
     /// Atomic RMW via an exclusive-monitor LL/SC loop:
-    /// `ops[0]` (early-clobber def) = old value, `ops[1]` = pointer, `ops[2]` = operand.
+    /// `ops[0]` (early-clobber def) = old value, `ops[1]` = pointer, `ops[2]` = operand, unless
+    /// `step` adds or subtracts an immediate.
     AtomicRmwLlsc {
         op: wz_ir::AtomicRmwOp,
+        step: Option<(crate::enc::AddSubOp, u16)>,
         size: MemSize,
         acquire: bool,
         release: bool,
