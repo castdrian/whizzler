@@ -1,5 +1,5 @@
 use wz_ir::{InstFlags, Module, ModuleBuilder, Opcode, Signature, TypeId, ValueId, verify_module};
-use wz_regalloc::{Operand, PRegSet};
+use wz_regalloc::{Constraint, Operand, PRegSet};
 use wz_target::{CallingConv, TargetSpec};
 
 use crate::isel::{ModuleInfo, lower_function};
@@ -109,6 +109,31 @@ fn a_call_can_use_every_argument_register() {
         let module = forwards_every_register(indirect, jump);
         with_ctx(&module, |ctx| compile_module(&module, ctx)).unwrap();
     }
+}
+
+#[test]
+fn an_undefined_argument_needs_no_register() {
+    let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+    let params = vec![TypeId::I64, TypeId::I64, TypeId::I64];
+    let callee = mb.declare_extern("callee", Signature::new(params, vec![], CallingConv::Rust));
+    let caller = mb.declare_function("caller", vec![TypeId::I64], vec![], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(caller);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let (x, undef) = (fb.param(0), fb.const_undef(TypeId::I64));
+        fb.call(callee, &[x, undef, x], TypeId::VOID, None, None);
+        fb.ret(&[]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    let lowered = with_ctx(&module, |ctx| {
+        lower_function(&ModuleInfo::new(&module, ctx), &module.functions[0]).unwrap()
+    });
+    let vcode = &lowered.vcode;
+    let call = vcode.insts.iter().position(|i| matches!(i.kind, MKind::Call { .. })).unwrap();
+    let passed = |n| vcode.inst_ops(call).iter().any(|op| matches!(op, Operand::Use(_, Constraint::Fixed(p)) if *p == px(n)));
+    assert_eq!([0, 1, 2].map(passed), [true, false, true]);
 }
 
 #[test]

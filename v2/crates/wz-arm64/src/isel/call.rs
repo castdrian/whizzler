@@ -42,6 +42,13 @@ impl Lower<'_> {
         })
     }
 
+    fn is_undef(&self, v: ValueId) -> bool {
+        self.f.value_meta(v).is_some_and(|meta| {
+            !meta.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+                && matches!(self.f.insts[meta.def as usize].op, Opcode::ConstUndef | Opcode::ConstPoison)
+        })
+    }
+
     pub(crate) fn lower_call_inst(&mut self, inst: &Inst) -> Result<(), CodegenError> {
         let f = self.f;
         let ops = f.inst_raw_operands(inst);
@@ -191,6 +198,9 @@ impl Lower<'_> {
                         }
                     }
                 }
+                continue;
+            }
+            if !has_byval && self.is_undef(args[i]) && locs.iter().all(|l| matches!(l, ArgLoc::Reg(p) if !crate::regs::is_vec(*p))) {
                 continue;
             }
             for (k, loc) in locs.iter().enumerate() {
