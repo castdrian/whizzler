@@ -44,6 +44,7 @@ impl FunctionPass for BuildInPlacePass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("build-in-place") { return Ok(PreservedAnalyses::ALL); }
         if matches!(cfg.level, OptLevel::None | OptLevel::Less) || func.slots.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }

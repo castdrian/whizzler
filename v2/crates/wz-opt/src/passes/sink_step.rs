@@ -27,6 +27,7 @@ impl FunctionPass for SinkStepPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("sink-step") { return Ok(PreservedAnalyses::ALL); }
         if matches!(cfg.level, OptLevel::None | OptLevel::Less) {
             return Ok(PreservedAnalyses::ALL);
         }

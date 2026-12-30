@@ -25,7 +25,7 @@ impl FunctionPass for FreshCopyPass {
         module: Option<&Module>,
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
-    ) -> Result<PreservedAnalyses, String> {
+    ) -> Result<PreservedAnalyses, String> { if crate::skips("fresh-copy") { return Ok(PreservedAnalyses::ALL); }
         if !module.is_some_and(|module| copies_bytes_after_allocating(func, module))
             || !crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))
         {

@@ -28,6 +28,7 @@ impl FunctionPass for NegativeOffsetPass {
         cfg: &OptPipelineConfig,
         _: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("negative-offset") { return Ok(PreservedAnalyses::ALL); }
         let is_wanted =
             cfg.level == OptLevel::Aggressive && cfg.target.target.arch == Arch::AArch64;
         if is_wanted && mask_offsets(func) {

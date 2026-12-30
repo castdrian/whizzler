@@ -25,6 +25,7 @@ impl FunctionPass for ShiftPairsPass {
         cfg: &OptPipelineConfig,
         _: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("shift-pairs") { return Ok(PreservedAnalyses::ALL); }
         let is_wanted = cfg.level == OptLevel::Aggressive
             && cfg.target.target.arch == Arch::AArch64
             && !crate::optimize_for_size(cfg.level);

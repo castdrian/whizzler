@@ -37,6 +37,7 @@ impl FunctionPass for TagDecodePass {
         cfg: &OptPipelineConfig,
         _: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("tag-decode") { return Ok(PreservedAnalyses::ALL); }
         let is_enabled = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
         if !is_enabled || crate::optimize_for_size(cfg.level) || !compare_decoded_tags(func) {
             return Ok(PreservedAnalyses::ALL);

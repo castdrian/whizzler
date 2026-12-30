@@ -251,3 +251,11 @@ fn allocate_full_with_info<F: MachineFunc>(
     out.stats = al.stats;
     Ok(())
 }
+
+pub fn skips(name: &str) -> bool {
+    static SKIPPED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SKIPPED
+        .get_or_init(|| std::env::var("WZ_SKIP").unwrap_or_default())
+        .split(',')
+        .any(|skipped| skipped == name)
+}

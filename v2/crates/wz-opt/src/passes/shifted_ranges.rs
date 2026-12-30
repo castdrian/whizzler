@@ -24,6 +24,7 @@ impl FunctionPass for ShiftedRangesPass {
         cfg: &OptPipelineConfig,
         _: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("shifted-ranges") { return Ok(PreservedAnalyses::ALL); }
         let is_wanted =
             cfg.level == OptLevel::Aggressive && cfg.target.target.arch == Arch::AArch64;
         if is_wanted && compare_in_place(func) {

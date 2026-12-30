@@ -25,7 +25,7 @@ impl FunctionPass for RefoldGvnPass {
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         let first = GvnPass.run(func, module, cfg, analyses)?;
-        if first.contains(PreservedAnalyses::CFG) {
+        if first.contains(PreservedAnalyses::CFG) || crate::skips("refold") {
             return Ok(first);
         }
         analyses.invalidate(first.union(PreservedAnalyses::EFFECTS));

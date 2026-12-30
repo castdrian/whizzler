@@ -27,6 +27,7 @@ impl FunctionPass for CompareShiftPass {
         cfg: &OptPipelineConfig,
         _: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("compare-shift") { return Ok(PreservedAnalyses::ALL); }
         if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
             || cfg.target.target.arch != Arch::AArch64
         {

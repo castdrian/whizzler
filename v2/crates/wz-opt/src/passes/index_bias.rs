@@ -34,6 +34,7 @@ impl FunctionPass for IndexBiasPass {
         cfg: &OptPipelineConfig,
         _: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("index-bias") { return Ok(PreservedAnalyses::ALL); }
         if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
             || cfg.target.target.arch != Arch::AArch64
         {

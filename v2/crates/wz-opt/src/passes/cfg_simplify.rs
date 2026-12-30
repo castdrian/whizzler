@@ -379,6 +379,7 @@ impl FunctionPass for CfgSimplifyPass {
                 if !heavy_cfg_mutated
                     && flags.has_phi
                     && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && !crate::skips("tag-phis")
                     && super::tag_phis::simplify_tag_phis(
                         func,
                         &mut shared_cfg,

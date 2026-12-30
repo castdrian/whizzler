@@ -89,6 +89,7 @@ impl ModulePass for ArgPromotionPass {
         analyses: &mut AnalysisCache,
         _wfc6_cache: Option<&ContentCache>,
     ) -> Result<PreservedAnalyses, String> {
+        if crate::skips("arg-promotion") { return Ok(PreservedAnalyses::ALL); }
         if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
             || !module
                 .functions

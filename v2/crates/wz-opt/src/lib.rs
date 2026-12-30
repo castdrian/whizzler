@@ -29,3 +29,11 @@ pub use pipeline::{
     AnalysisCache, FunctionPass, ModulePass, OptError, OptPipeline, OptPipelineConfig,
     PassStats, PgoMode, PreservedAnalyses, TargetCostModel, allow_loop_expansion,
 };
+
+pub fn skips(name: &str) -> bool {
+    static SKIPPED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SKIPPED
+        .get_or_init(|| std::env::var("WZ_SKIP").unwrap_or_default())
+        .split(',')
+        .any(|skipped| skipped == name)
+}

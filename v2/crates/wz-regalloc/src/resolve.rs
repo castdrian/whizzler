@@ -453,7 +453,7 @@ pub(crate) fn resolve(
     if !fast_o0 {
         demote_dead_reg_islands(a, &mut pieces, &mut vslot, &lazy_spill, &mut slots);
     }
-    let sunk = if fast_o0 {
+    let sunk = if fast_o0 || crate::skips("sink-spills") {
         Vec::new()
     } else {
         spill_sites::sink_spills(a, &pieces, &vslot, &mut lazy_spill)
