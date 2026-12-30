@@ -1,11 +1,14 @@
 //! Cost-model function inliner with bottom-up SCC traversal and `cold_tier`
 //! `-O3` auto-tiering (`06-wz-opt.md` §3.9).
+mod absorb;
+pub use absorb::absorb_sole_callees;
 mod feature_followup;
 mod constant_args;
 mod main_path;
 mod small_leaf;
 mod resolve;
 mod reuse;
+mod shared_size;
 #[cfg(test)]
 mod site_tests;
 mod slot_drop;
@@ -1800,7 +1803,7 @@ fn inline_into_caller(
                         .saturating_add(boost)
                         .min(cfg.max_inline_budget.max(950));
                 }
-                if cost > threshold {
+                if cost > threshold || cfg.whole_program && shared_size::is_too_large(&shared_size::Site { caller, call: &call_inst, callee, callers: caller_site_count, tier: call_site_tier }, module, cfg) {
                     continue;
                 }
             }

@@ -13,6 +13,10 @@ pub(super) struct Span {
 }
 
 impl Span {
+    pub(super) fn first(self) -> Label {
+        self.start
+    }
+
     /// Byte range of the instructions. Padding inserted later to align a loop header may
     /// separate them from the label bound right after them, so `len` bounds the range.
     pub(super) fn resolve(self, asm: &AsmOutput) -> Option<(u32, u32)> {
@@ -66,7 +70,8 @@ pub(super) fn unframed_ranges(
     code_end: u32,
 ) -> Vec<UnframedRange> {
     let offset = |label: Label| asm.label_offset(label).unwrap_or(code_end);
-    let emitted: Vec<usize> = (0..skipped.len()).filter(|&b| !skipped[b]).collect();
+    let mut emitted: Vec<usize> = (0..skipped.len()).filter(|&b| !skipped[b]).collect();
+    emitted.sort_by_key(|&b| offset(labels[b]));
     let mut ranges: Vec<UnframedRange> = Vec::new();
     for (k, &b) in emitted.iter().enumerate() {
         let end = emitted.get(k + 1).map_or(code_end, |&next| offset(labels[next]));

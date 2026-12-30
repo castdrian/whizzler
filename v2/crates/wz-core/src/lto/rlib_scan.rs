@@ -1030,6 +1030,19 @@ pub fn add_standard_runtime_roots(roots: &mut HashSet<String>) {
     }
 }
 
+/// Keeps the roots for `std`'s own allocator only when the allocator shims call it, so that
+/// finding one among the roots means that the program allocates with `malloc`.
+pub fn retain_linked_std_allocator(roots: &mut HashSet<String>, shim_calls: &[String]) {
+    let bare = |name: &str| name.trim_start_matches('_').to_owned();
+    let linked: HashSet<String> = shim_calls.iter().map(|name| bare(name)).collect();
+    roots.retain(|root| {
+        let allocates = ["alloc", "alloc_zeroed", "dealloc", "realloc"]
+            .iter()
+            .any(|method| root.strip_suffix(method).is_some_and(|prefix| prefix.ends_with("__rdl_")));
+        !allocates || linked.contains(&bare(root))
+    });
+}
+
 fn push_ar_header(ar: &mut Vec<u8>, name: &str, mode: &str, size: usize) {
     let start = ar.len();
     ar.extend_from_slice(

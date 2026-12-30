@@ -208,6 +208,7 @@ pub fn merge_and_icf_post_late_partitions(
             wz_opt::pipeline::OptPipelineConfig::for_level(opt_level, target)
                 .with_threads(threads.max(1));
         let mut cache = wz_opt::pipeline::AnalysisCache::new();
+        wz_opt::passes::call_system_allocator_directly(&mut merged_ir, &icf_cfg, external_roots)?;
         let invoke_res = {
             use wz_opt::pipeline::{
                 FunctionAnalysisCache, FunctionPass, ModulePass, PreservedAnalyses,
@@ -372,7 +373,8 @@ pub fn merge_and_icf_post_late_partitions(
                 &icf_cfg,
                 &mut cache,
                 None,
-            )
+            )?;
+            wz_opt::passes::absorb_sole_callees(&mut merged_ir, &icf_cfg, threads)
         });
         if has_meta {
             let mut name_to_fid: FxHashMap<&str, FuncId> =

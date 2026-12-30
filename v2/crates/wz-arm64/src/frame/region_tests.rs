@@ -15,11 +15,14 @@ struct Callees {
     hook: FuncId,
     leaf: FuncId,
     next: FuncId,
+    stop: FuncId,
 }
 
-/// A handler `fn(ptr, ptr, i64) -> i64` with three callees: `hook(ptr)`, which preserves the
-/// handler's argument registers, `leaf(i64) -> i64`, which clobbers everything, and `next`,
-/// which the handler may tail call.
+const STOP: SymRef = SymRef(3);
+
+/// A handler `fn(ptr, ptr, i64) -> i64` with four callees: `hook(ptr)`, which preserves the
+/// handler's argument registers, `leaf(i64) -> i64`, which clobbers everything, `next`,
+/// which the handler may tail call, and `stop`, which never returns.
 fn compile_handler(
     triple: &str,
     opt: OptLevel,
@@ -45,16 +48,17 @@ fn compile_handler_as(
             Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::PreserveNone),
         ),
         next: m.declare_extern_func("next", handler(cc)),
+        stop: m.declare_extern_func("stop", Signature::new(vec![], vec![], CallingConv::C)),
     };
     let id = m.define_function("handler", handler(cc), None);
     let mut fb = FunctionBuilder::new(m.defined_func_mut(id).unwrap());
     build(&mut fb, &callees);
     m.defined_func_mut(id).unwrap().meta.cold = is_cold;
     let ctx = ModuleCtx {
-        func_syms: &[SymRef(0), SymRef(1), SymRef(2), SymRef(3)],
+        func_syms: &[SymRef(0), SymRef(1), SymRef(2), STOP, SymRef(4)],
         data_syms: &[],
         extern_data: &[],
-        first_free_sym: 4,
+        first_free_sym: 5,
         pic: true,
         emit_debug: false,
         verify_regalloc: true,
@@ -127,6 +131,9 @@ impl Code {
             f.bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         let mut frames: Vec<Option<Frame>> = vec![None; words.len()];
         let mut work = vec![(0usize, NO_FRAME)];
+        let stops = |pc: usize| {
+            f.relocs.iter().any(|r| r.offset as usize == pc * 4 && r.symbol.0 == STOP.0)
+        };
         while let Some((pc, frame)) = work.pop() {
             if let Some(known) = frames[pc] {
                 assert_eq!(known, frame, "paths disagree at {pc}: {words:x?}");
@@ -148,6 +155,8 @@ impl Code {
             } else if leaves {
                 assert_eq!(frame, NO_FRAME, "exit at {pc} with a frame: {words:x?}");
             } else if w & 0xffe0_001f == 0xd420_0000 {
+            } else if stops(pc) {
+                step(w, frame, pc);
             } else if w & 0xfc00_0000 == 0x1400_0000 {
                 work.push((target(26, 0), frame));
             } else {
@@ -229,7 +238,7 @@ impl Code {
 }
 
 /// Targets of the `br x16` at `pc` when it reads a jump table laid out right after it:
-/// `cmp index, #n; b.hs; adr x16, table; ldrsw x17, [x16, index]; add; br x16`.
+/// `cmp index, #n; b.hs; adr x16, table; ldr* x17, [x16, index]; add; br x16`.
 fn jump_table(words: &[u32], pc: usize) -> Option<Vec<usize>> {
     if words[pc] != 0xd61f_0200 || pc < 5 || words[pc - 3] != 0x1000_0090 {
         return None;
@@ -238,7 +247,16 @@ fn jump_table(words: &[u32], pc: usize) -> Option<Vec<usize>> {
     assert_eq!(bounds_check & 0x7fc0_001f, 0x7100_001f, "bounds check: {words:x?}");
     let entries = ((bounds_check >> 10) & 0xfff) as usize;
     let table = pc + 1;
-    let target = |entry: usize| (table as i32 + words[table + entry] as i32 / 4) as usize;
+    let bytes = |at: usize| words[table + at / 4] >> (8 * (at % 4));
+    let target = |entry: usize| {
+        let distance = match words[pc - 2] & 0xffe0_fc00 {
+            0x3860_6800 => i32::from(bytes(entry) as u8),
+            0x38a0_6800 => i32::from(bytes(entry) as i8),
+            0x78a0_7800 => i32::from(bytes(2 * entry) as i16),
+            _ => bytes(4 * entry) as i32 / 4,
+        };
+        (table as i32 + distance) as usize
+    };
     Some((0..entries).map(target).collect())
 }
 
@@ -791,6 +809,7 @@ fn random_handler(rng: &mut Rng, fb: &mut FunctionBuilder<'_>, callees: &Callees
                 fb.switch(v, default, cases);
             }
             _ => {
+                fb.call(callees.stop, &[], TypeId::VOID, None, None);
                 fb.unreachable();
             }
         }

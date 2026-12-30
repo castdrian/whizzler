@@ -410,8 +410,20 @@ impl Lower<'_> {
             (a, b)
         };
         let size = sz(bits);
+        if op == Opcode::Sub && self.const_int(a) == Some(0) && self.const_int(b).is_none() {
+            let rb = self.reg(b)?;
+            let t = self.negated(size, rb);
+            let r = if self.is_low_bits_only(res) { t } else { self.zext_subword(t, bits) };
+            self.set1(res, r);
+            return Ok(());
+        }
         let ra = self.reg(a)?;
+        let moves_sign = matches!(bits, 32 | 64)
+            && self.const_int(b).is_some_and(|c| c & (u128::MAX >> (128 - bits)) == 1 << (bits - 1));
         let r = match op {
+            Opcode::Add | Opcode::Sub if moves_sign => {
+                self.logic(LogicOp::Eor, LogicImmOp::Eor, size, ra, b)?
+            }
             Opcode::Add if self.is_carry_free_logic_imm(a, b, size) => {
                 self.logic(LogicOp::Orr, LogicImmOp::Orr, size, ra, b)?
             }

@@ -1,16 +1,17 @@
-//! Inline short dynamic/ordering `memcmp` / `bcmp` fast-path expansion (`MemcmpInlinePass`).
+//! Inline short dynamic/ordering `memcmp` fast-path expansion (`MemcmpInlinePass`).
 //!
-//! Expands hot non-cold calls to `memcmp(a, b, n)` / `bcmp(a, b, n)` with `n <= 16`
-//! into an inline fast path:
+//! Calls whose length is a constant `n <= 16` take the whole expansion below, which
+//! then folds to a few instructions. An ordering call with a dynamic length inside a
+//! loop takes only steps 1 and 2 before the library call. A function that calls nothing
+//! else takes the whole expansion too, as its short comparisons then need no frame. Every
+//! other call stays as it is, since the length dispatch costs about 35 instructions.
 //! 1. `n == 0` -> `0`
 //! 2. 1st-byte fast reject: `a[0] != b[0]` -> `zext(a[0]) - zext(b[0])` (~80%+ of
 //!    lexicographical B-tree string comparisons exit in 4 instructions!)
 //! 3. `n == 1` -> `0`
 //! 4. `n in 2..=3`: inline byte compares for bytes 1 and 2
 //! 5. `n in 4..=8`: two overlapping `i32` unaligned loads (`0` and `n - 4`) with `Bswap`
-//!    (or branchless `xor|xor` when only tested against `0` / `bcmp`)
 //! 6. `n in 9..=16`: two overlapping `i64` unaligned loads (`0` and `n - 8`) with `Bswap`
-//!    (or branchless `xor|xor` when only tested against `0` / `bcmp`)
 //! 7. `n > 16`: fallback `Call(@memcmp, a, b, n)`
 //!
 //! Also inlines core's forward byte searches at O3 on AArch64. A shared
@@ -34,7 +35,7 @@ mod memchr_inline;
 const MAX_MEMCMP_INLINE_SITES: usize = 6;
 const MAX_CONST_INLINE_LEN: u128 = 16;
 
-/// Expands hot short `memcmp`/`bcmp` calls inline on little-endian AArch64/x86-64.
+/// Expands short `memcmp` calls inline on little-endian AArch64/x86-64.
 pub struct MemcmpInlinePass;
 
 impl FunctionPass for MemcmpInlinePass {
@@ -69,7 +70,7 @@ impl FunctionPass for MemcmpInlinePass {
         let mut has_memchr_aux = false;
         for cd in &func.aux_calls {
             if let CallTarget::Direct(id) = cd.target {
-                has_memcmp_aux |= classify_memcmp_callee(m, id).is_some();
+                has_memcmp_aux |= is_memcmp(m, id);
                 if scan_bytes && !has_memchr_aux {
                     has_memchr_aux = memchr_inline::matches_callee(m, id);
                 }
@@ -106,9 +107,9 @@ impl FunctionPass for MemcmpInlinePass {
                 let CallTarget::Direct(callee_id) = cd.target else {
                     continue;
                 };
-                let Some(is_bcmp) = classify_memcmp_callee(m, callee_id) else {
+                if !is_memcmp(m, callee_id) {
                     continue;
-                };
+                }
                 let Some(res_ty) = func.value_type(inst.result) else {
                     continue;
                 };
@@ -133,13 +134,13 @@ impl FunctionPass for MemcmpInlinePass {
                 if !matches!(len_ty, TypeId::I32 | TypeId::I64) {
                     continue;
                 }
-                if let Some((c, _)) = const_int_of(func, len_v)
-                    && (c == 0 || c > MAX_CONST_INLINE_LEN)
-                {
-                    continue;
-                }
-                let eq_only = is_bcmp || all_uses_are_eq_ne_zero(func, inst.result);
-                if eq_only && const_int_of(func, len_v).is_some() {
+                let const_len = const_int_of(func, len_v).map(|(c, _)| c);
+                let saves_frame = const_len.is_none() && makes_one_call(func);
+                let expand = match const_len {
+                    Some(c) => c != 0 && c <= MAX_CONST_INLINE_LEN,
+                    None => cold_tiers.tier(bb) == Tier::Hot,
+                } && !all_uses_are_eq_ne_zero(func, inst.result);
+                if !expand && !saves_frame {
                     continue;
                 }
                 sites.push(MemcmpSite {
@@ -152,7 +153,7 @@ impl FunctionPass for MemcmpInlinePass {
                     res_v: inst.result,
                     res_ty,
                     call_aux: inst.aux,
-                    eq_only,
+                    first_byte_only: const_len.is_none() && !saves_frame,
                 });
                 if sites.len() >= MAX_MEMCMP_INLINE_SITES {
                     break;
@@ -185,33 +186,36 @@ struct MemcmpSite {
     res_v: ValueId,
     res_ty: TypeId,
     call_aux: u16,
-    eq_only: bool,
+    first_byte_only: bool,
 }
 
-/// Returns `Some(is_bcmp)` if `callee_id` is a direct extern `memcmp` or `bcmp`
-/// with the standard `(ptr, ptr, i32|i64) -> i32|i64` signature.
-fn classify_memcmp_callee(module: &Module, callee_id: FuncId) -> Option<bool> {
-    let &FuncEntry::Extern(ext_idx) = module.func_index.get(callee_id.index())? else {
-        return None;
+/// Whether `func` makes a single call outside cold blocks, besides calls it returns with.
+fn makes_one_call(func: &Function) -> bool {
+    let warm = (0..func.blocks.len()).filter(|&bi| !func.blocks[bi].cold);
+    let needs_frame = |iid: &InstId| {
+        let next = func.inst_links[iid.index()].next;
+        matches!(func.insts[iid.index()].op, Opcode::Call | Opcode::IndirectCall | Opcode::Invoke)
+            && !(next.is_valid() && func.insts[next.index()].op == Opcode::Return)
     };
-    let ext = module.extern_funcs.get(ext_idx as usize)?;
-    let canon = ext.name.strip_prefix('_').unwrap_or(ext.name.as_str());
-    let is_bcmp = match canon {
-        "memcmp" => false,
-        "bcmp" => true,
-        _ => return None,
+    warm.flat_map(|bi| func.block_insts(BlockId::from_usize(bi))).filter(needs_frame).take(2).count() == 1
+}
+
+/// Whether `callee_id` is the extern `memcmp` with its standard signature. `bcmp` only
+/// reports equality, which is no cheaper inline than behind the call.
+fn is_memcmp(module: &Module, callee_id: FuncId) -> bool {
+    let Some(&FuncEntry::Extern(ext_idx)) = module.func_index.get(callee_id.index()) else {
+        return false;
     };
-    if ext.sig.variadic
-        || ext.sig.params.len() != 3
-        || ext.sig.params[0] != TypeId::PTR
-        || ext.sig.params[1] != TypeId::PTR
-        || !matches!(ext.sig.params[2], TypeId::I32 | TypeId::I64)
-        || ext.sig.returns.len() != 1
-        || !matches!(ext.sig.returns[0], TypeId::I32 | TypeId::I64)
-    {
-        return None;
-    }
-    Some(is_bcmp)
+    let Some(ext) = module.extern_funcs.get(ext_idx as usize) else {
+        return false;
+    };
+    ext.name.strip_prefix('_').unwrap_or(ext.name.as_str()) == "memcmp"
+        && !ext.sig.variadic
+        && matches!(
+            ext.sig.params[..],
+            [TypeId::PTR, TypeId::PTR, TypeId::I32 | TypeId::I64]
+        )
+        && matches!(ext.sig.returns[..], [TypeId::I32 | TypeId::I64])
 }
 
 fn all_uses_are_eq_ne_zero(func: &Function, target: ValueId) -> bool {
@@ -488,7 +492,6 @@ fn emit_overlap_chunk_blocks(
     word_ty: TypeId,
     word_bytes: u64,
     res_ty: TypeId,
-    eq_only: bool,
     incomings: &mut Vec<(BlockId, ValueId)>,
 ) {
     let wb_c = append_const_int(func, bb, len_ty, u128::from(word_bytes));
@@ -569,52 +572,6 @@ fn emit_overlap_chunk_blocks(
         ValueFlags::NONE,
     );
 
-    if eq_only {
-        let x0 = append_val_inst(
-            func,
-            bb,
-            Opcode::Xor,
-            word_ty,
-            &[a0.raw(), b0.raw()],
-            0,
-            ValueFlags::NONE,
-        );
-        let x1 = append_val_inst(
-            func,
-            bb,
-            Opcode::Xor,
-            word_ty,
-            &[a1.raw(), b1.raw()],
-            0,
-            ValueFlags::NONE,
-        );
-        let diff = append_val_inst(
-            func,
-            bb,
-            Opcode::Or,
-            word_ty,
-            &[x0.raw(), x1.raw()],
-            0,
-            ValueFlags::NONE,
-        );
-        let wzero = append_const_int(func, bb, word_ty, 0);
-        let is_eq = append_icmp(func, bb, ICmpPred::Eq, diff, wzero);
-        let r0 = append_const_int(func, bb, res_ty, 0);
-        let r1 = append_const_int(func, bb, res_ty, 1);
-        let res = append_val_inst(
-            func,
-            bb,
-            Opcode::Select,
-            res_ty,
-            &[is_eq.raw(), r0.raw(), r1.raw()],
-            0,
-            ValueFlags::NONE,
-        );
-        append_jump(func, bb, cont_bb);
-        incomings.push((bb, res));
-        return;
-    }
-
     let aw0 = append_val_inst(
         func,
         bb,
@@ -675,6 +632,86 @@ fn emit_overlap_chunk_blocks(
     incomings.push((bb, res));
 }
 
+/// Compares lengths 2 to 16 whose first bytes are equal; returns the entry block.
+fn expand_length_dispatch(
+    func: &mut Function,
+    s: &MemcmpSite,
+    region: RegionId,
+    c0_res: ValueId,
+    cont_bb: BlockId,
+    bb_fallback: BlockId,
+    incomings: &mut Vec<(BlockId, ValueId)>,
+) -> BlockId {
+    let [bb_gt1, bb_lt4, bb_2_3, bb_len2, bb_b2, bb_le8, bb_4_8, bb_le16, bb_9_16] =
+        std::array::from_fn(|_| {
+            let bb = func.create_block();
+            func.blocks[bb.index()].region = region;
+            bb
+        });
+
+    let c1_len = append_const_int(func, bb_gt1, s.len_ty, 1);
+    let is_one = append_icmp(func, bb_gt1, ICmpPred::Eq, s.len_v, c1_len);
+    append_branch(func, bb_gt1, is_one, cont_bb, bb_lt4);
+    incomings.push((bb_gt1, c0_res));
+
+    let c4_len = append_const_int(func, bb_lt4, s.len_ty, 4);
+    let lt4 = append_icmp(func, bb_lt4, ICmpPred::Ult, s.len_v, c4_len);
+    append_branch(func, bb_lt4, lt4, bb_2_3, bb_le8);
+
+    let d1 = append_byte_diff(func, bb_2_3, s.p1, s.p2, 1, s.res_ty);
+    let b1_ne = append_icmp(func, bb_2_3, ICmpPred::Ne, d1, c0_res);
+    append_branch(func, bb_2_3, b1_ne, cont_bb, bb_len2);
+    incomings.push((bb_2_3, d1));
+
+    let c2_len = append_const_int(func, bb_len2, s.len_ty, 2);
+    let is_two = append_icmp(func, bb_len2, ICmpPred::Eq, s.len_v, c2_len);
+    append_branch(func, bb_len2, is_two, cont_bb, bb_b2);
+    incomings.push((bb_len2, c0_res));
+
+    let d2 = append_byte_diff(func, bb_b2, s.p1, s.p2, 2, s.res_ty);
+    append_jump(func, bb_b2, cont_bb);
+    incomings.push((bb_b2, d2));
+
+    let c8_len = append_const_int(func, bb_le8, s.len_ty, 8);
+    let le8 = append_icmp(func, bb_le8, ICmpPred::Ule, s.len_v, c8_len);
+    append_branch(func, bb_le8, le8, bb_4_8, bb_le16);
+
+    emit_overlap_chunk_blocks(
+        func,
+        bb_4_8,
+        cont_bb,
+        region,
+        s.p1,
+        s.p2,
+        s.len_v,
+        s.len_ty,
+        TypeId::I32,
+        4,
+        s.res_ty,
+        incomings,
+    );
+
+    let c16_len = append_const_int(func, bb_le16, s.len_ty, 16);
+    let le16 = append_icmp(func, bb_le16, ICmpPred::Ule, s.len_v, c16_len);
+    append_branch(func, bb_le16, le16, bb_9_16, bb_fallback);
+
+    emit_overlap_chunk_blocks(
+        func,
+        bb_9_16,
+        cont_bb,
+        region,
+        s.p1,
+        s.p2,
+        s.len_v,
+        s.len_ty,
+        TypeId::I64,
+        8,
+        s.res_ty,
+        incomings,
+    );
+    bb_gt1
+}
+
 fn expand_memcmp_site(func: &mut Function, s: MemcmpSite) {
     let region = func.blocks[s.bb.index()].region;
 
@@ -716,29 +753,8 @@ fn expand_memcmp_site(func: &mut Function, s: MemcmpSite) {
     }
 
     let bb_b0 = func.create_block();
-    let bb_gt1 = func.create_block();
-    let bb_lt4 = func.create_block();
-    let bb_2_3 = func.create_block();
-    let bb_len2 = func.create_block();
-    let bb_b2 = func.create_block();
-    let bb_le8 = func.create_block();
-    let bb_4_8 = func.create_block();
-    let bb_le16 = func.create_block();
-    let bb_9_16 = func.create_block();
     let bb_fallback = func.create_block();
-    for b in [
-        bb_b0,
-        bb_gt1,
-        bb_lt4,
-        bb_2_3,
-        bb_len2,
-        bb_b2,
-        bb_le8,
-        bb_4_8,
-        bb_le16,
-        bb_9_16,
-        bb_fallback,
-    ] {
+    for b in [bb_b0, bb_fallback] {
         func.blocks[b.index()].region = region;
     }
 
@@ -752,71 +768,13 @@ fn expand_memcmp_site(func: &mut Function, s: MemcmpSite) {
 
     let d0 = append_byte_diff(func, bb_b0, s.p1, s.p2, 0, s.res_ty);
     let b0_ne = append_icmp(func, bb_b0, ICmpPred::Ne, d0, c0_res);
-    append_branch(func, bb_b0, b0_ne, cont_bb, bb_gt1);
+    let bb_equal = if s.first_byte_only {
+        bb_fallback
+    } else {
+        expand_length_dispatch(func, &s, region, c0_res, cont_bb, bb_fallback, &mut incomings)
+    };
+    append_branch(func, bb_b0, b0_ne, cont_bb, bb_equal);
     incomings.push((bb_b0, d0));
-
-    let c1_len = append_const_int(func, bb_gt1, s.len_ty, 1);
-    let is_one = append_icmp(func, bb_gt1, ICmpPred::Eq, s.len_v, c1_len);
-    append_branch(func, bb_gt1, is_one, cont_bb, bb_lt4);
-    incomings.push((bb_gt1, c0_res));
-
-    let c4_len = append_const_int(func, bb_lt4, s.len_ty, 4);
-    let lt4 = append_icmp(func, bb_lt4, ICmpPred::Ult, s.len_v, c4_len);
-    append_branch(func, bb_lt4, lt4, bb_2_3, bb_le8);
-
-    let d1 = append_byte_diff(func, bb_2_3, s.p1, s.p2, 1, s.res_ty);
-    let b1_ne = append_icmp(func, bb_2_3, ICmpPred::Ne, d1, c0_res);
-    append_branch(func, bb_2_3, b1_ne, cont_bb, bb_len2);
-    incomings.push((bb_2_3, d1));
-
-    let c2_len = append_const_int(func, bb_len2, s.len_ty, 2);
-    let is_two = append_icmp(func, bb_len2, ICmpPred::Eq, s.len_v, c2_len);
-    append_branch(func, bb_len2, is_two, cont_bb, bb_b2);
-    incomings.push((bb_len2, c0_res));
-
-    let d2 = append_byte_diff(func, bb_b2, s.p1, s.p2, 2, s.res_ty);
-    append_jump(func, bb_b2, cont_bb);
-    incomings.push((bb_b2, d2));
-
-    let c8_len = append_const_int(func, bb_le8, s.len_ty, 8);
-    let le8 = append_icmp(func, bb_le8, ICmpPred::Ule, s.len_v, c8_len);
-    append_branch(func, bb_le8, le8, bb_4_8, bb_le16);
-
-    emit_overlap_chunk_blocks(
-        func,
-        bb_4_8,
-        cont_bb,
-        region,
-        s.p1,
-        s.p2,
-        s.len_v,
-        s.len_ty,
-        TypeId::I32,
-        4,
-        s.res_ty,
-        s.eq_only,
-        &mut incomings,
-    );
-
-    let c16_len = append_const_int(func, bb_le16, s.len_ty, 16);
-    let le16 = append_icmp(func, bb_le16, ICmpPred::Ule, s.len_v, c16_len);
-    append_branch(func, bb_le16, le16, bb_9_16, bb_fallback);
-
-    emit_overlap_chunk_blocks(
-        func,
-        bb_9_16,
-        cont_bb,
-        region,
-        s.p1,
-        s.p2,
-        s.len_v,
-        s.len_ty,
-        TypeId::I64,
-        8,
-        s.res_ty,
-        s.eq_only,
-        &mut incomings,
-    );
 
     let fb_res = append_val_inst(
         func,
@@ -891,180 +849,163 @@ mod tests {
         Ok(ExternAction::Return(vec![InterpValue::i32(r)]))
     }
 
-    #[test]
-    fn memcmp_inline_matches_libc_sign_across_all_lengths_and_positions() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Site {
+        Straight,
+        InLoop,
+        OnlyCall,
+    }
+
+    fn fixture(site: Site, const_len: Option<u64>) -> (Module, FuncId) {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let mut mb = ModuleBuilder::new(target);
+        let params = vec![TypeId::PTR, TypeId::PTR, TypeId::I64];
         let memcmp_fn = mb.declare_extern(
             "memcmp",
-            Signature::new(
-                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
-                vec![TypeId::I32],
-                CallingConv::C,
-            ),
+            Signature::new(params.clone(), vec![TypeId::I32], CallingConv::C),
         );
-        let fid = mb.declare_function(
-            "cmp_dyn",
-            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            // Seed a non-zero constant at aux_consts[0] so ConstInt must index
-            // aux_consts via ops_start (not aux=0 -> aux_consts[0]).
-            let _seed = fb.const_int(TypeId::I64, 16);
-            let (a, b, n) = (fb.param(0), fb.param(1), fb.param(2));
-            // Pre-populate aux_consts[0] = 1 so any ConstInt with wrong ops_start=0 fails immediately.
-            let c1_pre = fb.const_int(TypeId::I64, 1);
-            let n_eff = fb.binop(Opcode::Add, InstFlags::NONE, n, c1_pre);
-            let n_orig = fb.binop(Opcode::Sub, InstFlags::NONE, n_eff, c1_pre);
-            let r = fb
-                .call(memcmp_fn, &[a, b, n_orig], TypeId::I32, None, None)
-                .unwrap();
+        let step_fn = mb.declare_extern("step", Signature::new(vec![], vec![], CallingConv::C));
+        let fid =
+            mb.declare_function("cmp", params, vec![TypeId::I32], CallingConv::Rust);
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let (a, b) = (fb.param(0), fb.param(1));
+        let one = fb.const_int(TypeId::I64, 1);
+        let n = const_len.map_or(fb.param(2), |c| fb.const_int(TypeId::I64, u128::from(c)));
+        if site == Site::Straight {
+            let r = fb.call(memcmp_fn, &[a, b, n], TypeId::I32, None, None).unwrap();
             fb.ret(&[r]);
-            fb.finish();
+        } else if site == Site::OnlyCall {
+            let r = fb.call(memcmp_fn, &[a, b, n], TypeId::I32, None, None).unwrap();
+            let zero = fb.const_int(TypeId::I32, 0);
+            let differs = fb.icmp(ICmpPred::Ne, r, zero);
+            let differs = fb.cast(Opcode::ZExt, differs, TypeId::I32);
+            fb.ret(&[differs]);
+        } else {
+            let start = fb.const_int(TypeId::I64, 0);
+            let (body, exit) = (fb.create_block(), fb.create_block());
+            fb.jump(body);
+            fb.switch_to_block(body);
+            let (phi, i) = fb.phi(TypeId::I64, &[(entry, start)]);
+            let r = fb.call(memcmp_fn, &[a, b, n], TypeId::I32, None, None).unwrap();
+            fb.call(step_fn, &[], TypeId::VOID, None, None);
+            let next = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            fb.add_phi_incoming(phi, body, next);
+            let more = fb.icmp(ICmpPred::Ult, i, one);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(exit);
+            fb.ret(&[r]);
         }
-        let orig = mb.finish();
-        verify_module(&orig).unwrap();
+        fb.finish();
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        (m, fid)
+    }
 
-        let mut opt = orig.clone();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut cache = FunctionAnalysisCache::new();
-        let mut f = opt.functions[0].clone();
-        let pres = MemcmpInlinePass
-            .run(&mut f, Some(&opt), &cfg, &mut cache)
+    fn optimize(m: &mut Module) -> PreservedAnalyses {
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, m.target);
+        let mut f = m.functions[0].clone();
+        let preserved = MemcmpInlinePass
+            .run(&mut f, Some(m), &cfg, &mut FunctionAnalysisCache::new())
             .unwrap();
-        assert_eq!(pres, PreservedAnalyses::NONE);
-        opt.functions[0] = f;
-        verify_module(&opt).unwrap();
+        m.functions[0] = f;
+        verify_module(m).unwrap();
+        preserved
+    }
 
-        let sign = |v: i32| v.signum();
-        for len in 0..=24usize {
-            let mut cases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            let base: Vec<u8> = (0..len).map(|i| (0x41 + (i as u8 * 7)) ^ 0x10).collect();
-            cases.push((base.clone(), base.clone()));
-            for pos in 0..len {
-                let mut hi = base.clone();
-                hi[pos] = hi[pos].wrapping_add(1);
-                cases.push((base.clone(), hi.clone()));
-                cases.push((hi, base.clone()));
-                let mut a_sig = base.clone();
-                let mut b_sig = base.clone();
-                a_sig[pos] = 0x7f;
-                b_sig[pos] = 0x80;
-                cases.push((a_sig.clone(), b_sig.clone()));
-                cases.push((b_sig, a_sig));
-                let mut a_ext = base.clone();
-                let mut b_ext = base.clone();
-                a_ext[pos] = 0x00;
-                b_ext[pos] = 0xff;
-                cases.push((a_ext.clone(), b_ext.clone()));
-                cases.push((b_ext, a_ext));
+    type Host = fn(&mut ShadowMemory, &[InterpValue]) -> Result<ExternAction, InterpError>;
+
+    fn no_library_call(
+        _: &mut ShadowMemory,
+        args: &[InterpValue],
+    ) -> Result<ExternAction, InterpError> {
+        panic!("library call for length {:?}", args[2]);
+    }
+
+    fn compare(m: &Module, fid: FuncId, a: &[u8], b: &[u8], host: Host) -> i32 {
+        let mut interp = Interpreter::new(m, InterpConfig::default());
+        interp.register_extern("memcmp", host);
+        interp.register_extern("step", |_, _| Ok(ExternAction::Return(vec![])));
+        let mut pointer = |bytes: &[u8]| match bytes {
+            [] => wz_ir::Pointer { alloc: None, offset: 1 },
+            _ => interp.memory_mut().alloc_external(bytes, 1, false),
+        };
+        let args = [
+            InterpValue::Ptr(pointer(a)),
+            InterpValue::Ptr(pointer(b)),
+            InterpValue::i64(a.len() as i64),
+        ];
+        match interp.run(fid, &args).unwrap().status {
+            InterpStatus::Returned(vals) => match vals[0] {
+                InterpValue::Int { bits, .. } => (bits as i32).signum(),
+                _ => panic!("expected int return"),
+            },
+            other => panic!("unexpected status: {other:?}"),
+        }
+    }
+
+    fn cases(len: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let base: Vec<u8> = (0..len).map(|i| (0x41 + (i as u8 * 7)) ^ 0x10).collect();
+        let mut out = vec![(base.clone(), base.clone())];
+        for pos in 0..len {
+            for (x, y) in [(1, 2), (0x7f, 0x80), (0x00, 0xff)] {
+                let (mut lo, mut hi) = (base.clone(), base.clone());
+                lo[pos] = x;
+                hi[pos] = y;
+                out.push((lo.clone(), hi.clone()));
+                out.push((hi, lo));
             }
-            for (buf1, buf2) in cases {
-                let run_one = |m: &Module, is_opt: bool| -> i32 {
-                    let mut interp = Interpreter::new(m, InterpConfig::default());
-                    if is_opt {
-                        interp.register_extern("memcmp", |mem, args| {
-                            if let InterpValue::Int { bits, .. } = args[2] {
-                                assert!(
-                                    bits > 16,
-                                    "inline memcmp path must handle len={bits} without extern call"
-                                );
-                            }
-                            memcmp_host(mem, args)
-                        });
-                    } else {
-                        interp.register_extern("memcmp", memcmp_host);
-                    }
-                    let (p1, p2) = if buf1.is_empty() {
-                        // Dangling non-null address (0x1): len == 0 must not dereference.
-                        (
-                            wz_ir::Pointer { alloc: None, offset: 1 },
-                            wz_ir::Pointer { alloc: None, offset: 1 },
-                        )
-                    } else {
-                        (
-                            interp.memory_mut().alloc_external(&buf1, 1, false),
-                            interp.memory_mut().alloc_external(&buf2, 1, false),
-                        )
-                    };
-                    let out = interp
-                        .run(
-                            fid,
-                            &[
-                                InterpValue::Ptr(p1),
-                                InterpValue::Ptr(p2),
-                                InterpValue::i64(len as i64),
-                            ],
-                        )
-                        .unwrap();
-                    match out.status {
-                        InterpStatus::Returned(vals) => match vals[0] {
-                            InterpValue::Int { bits, .. } => bits as i32,
-                            _ => panic!("expected int return"),
-                        },
-                        other => panic!("unexpected status: {other:?}"),
-                    }
-                };
-                let r_orig = run_one(&orig, false);
-                let r_opt = run_one(&opt, true);
-                assert_eq!(
-                    sign(r_orig),
-                    sign(r_opt),
-                    "mismatch for len={len} buf1={buf1:?} buf2={buf2:?}: orig={r_orig} opt={r_opt}"
-                );
+        }
+        out
+    }
+
+    #[test]
+    fn constant_lengths_expand_without_a_library_call() {
+        for len in 1..=16usize {
+            let (mut m, fid) = fixture(Site::Straight, Some(len as u64));
+            assert_eq!(optimize(&mut m), PreservedAnalyses::NONE);
+            for (a, b) in cases(len) {
+                let want = a.cmp(&b) as i32;
+                assert_eq!(compare(&m, fid, &a, &b, no_library_call), want, "len={len} {a:?} {b:?}");
             }
         }
     }
 
     #[test]
-    fn memcmp_inline_handles_bcmp_without_bswap() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let bcmp_fn = mb.declare_extern(
-            "bcmp",
-            Signature::new(
-                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
-                vec![TypeId::I32],
-                CallingConv::C,
-            ),
-        );
-        let fid = mb.declare_function(
-            "eq_dyn",
-            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
-            vec![TypeId::I1],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let (a, b, n) = (fb.param(0), fb.param(1), fb.param(2));
-            let r = fb
-                .call(bcmp_fn, &[a, b, n], TypeId::I32, None, None)
-                .unwrap();
-            let z = fb.const_int(TypeId::I32, 0);
-            let eq = fb.icmp(ICmpPred::Eq, r, z);
-            fb.ret(&[eq]);
-            fb.finish();
+    fn dynamic_ordering_in_a_loop_tests_only_the_first_byte_inline() {
+        let (mut m, fid) = fixture(Site::InLoop, None);
+        let before = m.functions[0].insts.len();
+        assert_eq!(optimize(&mut m), PreservedAnalyses::NONE);
+        assert!(m.functions[0].insts.len() - before < 20);
+        for len in 0..=24usize {
+            for (a, b) in cases(len) {
+                let decided = len == 0 || a[0] != b[0];
+                let host = if decided { no_library_call } else { memcmp_host };
+                let want = a.cmp(&b) as i32;
+                assert_eq!(compare(&m, fid, &a, &b, host), want, "len={len} {a:?} {b:?}");
+            }
         }
-        let mut m = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut cache = FunctionAnalysisCache::new();
-        let mut f = m.functions[0].clone();
-        let pres = MemcmpInlinePass
-            .run(&mut f, Some(&m), &cfg, &mut cache)
-            .unwrap();
-        assert_eq!(pres, PreservedAnalyses::NONE);
-        assert!(
-            !f.insts.iter().any(|i| i.op == Opcode::Bswap),
-            "bcmp/eq-only memcmp inline must omit Bswap"
-        );
-        m.functions[0] = f;
-        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn the_only_call_of_a_function_compares_short_lengths_inline() {
+        let (mut m, fid) = fixture(Site::OnlyCall, None);
+        assert_eq!(optimize(&mut m), PreservedAnalyses::NONE);
+        for len in 0..=24usize {
+            for (a, b) in cases(len) {
+                let host = if len <= 16 { no_library_call } else { memcmp_host };
+                let want = i32::from(a != b);
+                assert_eq!(compare(&m, fid, &a, &b, host), want, "len={len} {a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_ordering_outside_a_loop_stays_a_library_call() {
+        let (mut m, _) = fixture(Site::Straight, None);
+        let before = m.functions[0].insts.len();
+        assert_eq!(optimize(&mut m), PreservedAnalyses::ALL);
+        assert_eq!(m.functions[0].insts.len(), before);
     }
 }

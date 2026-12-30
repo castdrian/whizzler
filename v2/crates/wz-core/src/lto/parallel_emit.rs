@@ -26,10 +26,10 @@ use crate::lto::{
     WzThinData, compute_partitions_extern_effects, dedup_cross_partition_rodata,
     dedup_identical_partition_functions_with_max_rounds, effective_partition_opt_level,
     gc_and_reinternalize_partitions, gc_dead_module_items, hide_non_exported_exe_symbols,
-    import_immutable_rodata_into_partitions, import_thin_functions_with_dll,
+    fold_unwritten_statics, import_immutable_rodata_into_partitions, import_thin_functions_with_dll,
     internalize_partition_module, mark_partition_non_addr_taken_unnamed_addr,
     merge_and_icf_post_late_partitions, module_inst_weight,
-    recompute_partitions_extern_nounwind,
+    recompute_partitions_extern_nounwind, trap_directly,
 };
 use crate::lto::rlib_scan::format_temp_artifact_path;
 use crate::module::CoreModule as WzModule;
@@ -963,7 +963,14 @@ pub fn emit_partitions_parallel(
     // `ScanUnrollPass`, `InstCombinePass`, `ByteReductionsPass`, and `GvnPass` see their
     // constant bytes during post-LTO optimization (cleared back to empty `External`
     // declarations right before backend object emission).
-    if thin_ctx.is_some() && tm.opt_level != OptLevel::None && n >= 2 {
+    if let Some((_, roots, _)) = thin_ctx
+        && tm.opt_level != OptLevel::None
+        && n >= 2
+    {
+        if merge_post_late {
+            trap_directly(&mut partitions);
+            fold_unwritten_statics(&mut partitions, &roots.iter().cloned().collect());
+        }
         import_immutable_rodata_into_partitions(&mut partitions);
     }
 
@@ -1112,8 +1119,14 @@ pub fn emit_partitions_parallel(
                 // Defer `dedup_cross_partition_rodata` to B2.5 (post-late) so late passes
                 // keep direct access to immutable `.rodata` bytes for constant folding and
                 // cross-partition BLAKE3 dedup runs once instead of twice.
+                if merge_post_late {
+                    trap_directly(&mut post_early);
+                }
                 let (_gc_dropped, _gc_reint) =
                     gc_and_reinternalize_partitions(&mut post_early, ext_roots_fx);
+                if merge_post_late && fold_unwritten_statics(&mut post_early, ext_roots_fx) > 0 {
+                    import_immutable_rodata_into_partitions(&mut post_early);
+                }
                 if let Some(ref mut roots_set) = post_early_roots_owned {
                     for (ir, meta) in &post_early {
                         for f in &ir.functions {
@@ -1250,7 +1263,7 @@ pub fn emit_partitions_parallel(
         let (_post_late_dropped, _post_late_reint) =
             gc_and_reinternalize_partitions(&mut post_late, ext_roots_fx);
 
-        // Unified post-late FatLTO merge (Mach-O/ELF/COFF BigObj, `Fat` + `cgu=1`, `<= 40_000` funcs):
+        // Unified post-late FatLTO merge (Mach-O/ELF/COFF BigObj, `Fat` + `cgu=1`):
         // collapse all parallel post-late partitions into one whole-program module so one
         // global `BisimulationIcfPass`, cold-tail outliner, and `wz-obj` rodata/ICF pass
         // cover the entire binary while saturating all leased threads.

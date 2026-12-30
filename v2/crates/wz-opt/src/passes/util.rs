@@ -1115,8 +1115,8 @@ pub(crate) fn resolve_rodata_ptr(func: &Function, mut ptr: ValueId) -> Option<(D
     None
 }
 
-/// Resolves `ptr` to an in-bounds byte slice inside a reloc-free immutable `DataSection::Rodata`
-/// object (`AArch64` / `X86_64` little-endian targets).
+/// Resolves `ptr` to an in-bounds byte slice without relocations inside an immutable
+/// `DataSection::Rodata` object (`AArch64` / `X86_64` little-endian targets).
 pub(crate) fn resolve_immutable_rodata_slice<'m>(
     func: &Function,
     module: &'m Module,
@@ -1131,26 +1131,11 @@ pub(crate) fn resolve_immutable_rodata_slice<'m>(
         return None;
     }
     let (did, off) = resolve_rodata_ptr(func, ptr)?;
-    let obj = module.data_objects.get(did.index())?;
-    if obj.section != DataSection::Rodata
-        || obj.writable
-        || !obj.relocs.is_empty()
-        || obj.bytes.is_empty()
-        || !matches!(
-            obj.linkage,
-            Linkage::Internal
-                | Linkage::Private
-                | Linkage::External
-                | Linkage::LinkOnceOdr
-                | Linkage::WeakOdr
-                | Linkage::AvailableExternally
-        )
-    {
-        return None;
-    }
+    let obj = super::const_pointers::immutable_data(module, did)?;
     let start = off.checked_add(extra_off)?;
     let end = start.checked_add(byte_len)?;
-    obj.bytes.get(start..end)
+    let bytes = obj.bytes.get(start..end)?;
+    super::const_pointers::relocs_in(module, obj, start..end).next().is_none().then_some(bytes)
 }
 
 /// Reads `byte_len` (`<= 16`) little-endian bytes from an immutable `Rodata` pointer at `extra_off`.

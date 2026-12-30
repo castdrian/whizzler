@@ -615,7 +615,7 @@ impl Assembler {
                                     counts[target.index() as usize].saturating_add(1);
                             }
                         }
-                        Item::JumpTable { base, targets } => {
+                        Item::JumpTable { base, targets, .. } => {
                             if (base.index() as usize) < counts.len() {
                                 counts[base.index() as usize] =
                                     counts[base.index() as usize].saturating_add(1);
@@ -1673,8 +1673,8 @@ mod tests {
         use wz_ir::{CallingConv, ICmpPred, ModuleBuilder, TypeId};
         use wz_target::{OptLevel, TargetSpec};
 
-        let compile_loop = |func_cold: bool, loop_block_cold: bool| {
-            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let compile_loop = |triple: &str, func_cold: bool, loop_block_cold: bool| {
+            let target = TargetSpec::parse(triple).unwrap();
             let mut mb = ModuleBuilder::new(target);
             let fid = mb.declare_function(
                 "loop_align_fn",
@@ -1729,13 +1729,17 @@ mod tests {
             compile_module_with_opt(&m, &ctx, OptLevel::Aggressive).expect("compile")
         };
 
-        let hot = compile_loop(false, false);
+        let apple = compile_loop("aarch64-apple-darwin", false, false);
+        assert_eq!(apple.functions[0].align, 4, "Apple cores need no aligned loops");
+
+        let linux = "aarch64-unknown-linux-gnu";
+        let hot = compile_loop(linux, false, false);
         assert_eq!(hot.functions[0].align, 16, "hot compact loop at -O3 must align to 16");
 
-        let cold_fn = compile_loop(true, false);
+        let cold_fn = compile_loop(linux, true, false);
         assert_eq!(cold_fn.functions[0].align, 4, "cold function must keep align == 4");
 
-        let cold_blk = compile_loop(false, true);
+        let cold_blk = compile_loop(linux, false, true);
         assert_eq!(cold_blk.functions[0].align, 4, "cold-block loop must keep align == 4");
     }
 

@@ -30,6 +30,25 @@ impl Lower<'_> {
         out
     }
 
+    /// The address of a stack slot, computed next to the call that takes it: one instruction, like
+    /// a copy from the callee-saved register that would hold the address between calls.
+    fn own_slot_address(&mut self, v: ValueId) -> Result<Option<VReg>, CodegenError> {
+        if self.is_o0 || self.seh.is_some() || self.ty(v) != TypeId::PTR || self.addr_chain_reg_base(v).is_some() {
+            return Ok(None);
+        }
+        Ok(match self.addr_of(v)? {
+            Addr { base: MBase::Frame(slot), off, .. } => Some(self.frame_addr(slot, off)),
+            _ => None,
+        })
+    }
+
+    fn is_undef(&self, v: ValueId) -> bool {
+        self.f.value_meta(v).is_some_and(|meta| {
+            !meta.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+                && matches!(self.f.insts[meta.def as usize].op, Opcode::ConstUndef | Opcode::ConstPoison)
+        })
+    }
+
     pub(crate) fn lower_call_inst(&mut self, inst: &Inst) -> Result<(), CodegenError> {
         let f = self.f;
         let ops = f.inst_raw_operands(inst);
@@ -108,7 +127,10 @@ impl Lower<'_> {
         let mut has_byval = false;
         for (i, &a) in args.iter().enumerate() {
             let attr = if i < sig.params.len() { sig.param_attr(i) } else { Default::default() };
-            let mut regs = self.regs(a)?;
+            let mut regs = match self.own_slot_address(a)? {
+                Some(address) => vec![address],
+                None => self.regs(a)?,
+            };
             if let ParamKind::ByVal { size, align } = attr.kind {
                 has_byval = true;
                 let obj = self.new_frame_obj(size, align.max(1));
@@ -176,6 +198,9 @@ impl Lower<'_> {
                         }
                     }
                 }
+                continue;
+            }
+            if !has_byval && self.is_undef(args[i]) && locs.iter().all(|l| matches!(l, ArgLoc::Reg(p) if !crate::regs::is_vec(*p))) {
                 continue;
             }
             for (k, loc) in locs.iter().enumerate() {

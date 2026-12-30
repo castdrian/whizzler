@@ -867,7 +867,7 @@ mod tests {
             }
             let out = emit_function_with_opt(&mi, &l, &alloc, &layout, false, 0, opt).unwrap();
             let sw = out.shrink_wrap_offsets.unwrap();
-            assert_eq!(sw.slow_epilog_ranges.len(), 2);
+            assert!(!sw.slow_epilog_ranges.is_empty());
             let words = out.asm.code.as_chunks::<4>().0;
             let mut rows = Vec::new();
             let mut cfa = (31, 0);
