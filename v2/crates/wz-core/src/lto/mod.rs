@@ -8,6 +8,7 @@ mod direct_traps;
 pub mod extern_effects;
 mod gc;
 mod merge;
+mod named_functions;
 pub mod parallel_emit;
 mod partition;
 pub mod rlib_scan;
