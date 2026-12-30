@@ -9,7 +9,7 @@ use super::HotFastPathSplitPass;
 use crate::passes::InlinePass;
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipeline, OptPipelineConfig};
 
-fn test_target() -> TargetSpec {
+pub(super) fn test_target() -> TargetSpec {
     TargetSpec::parse("aarch64-apple-darwin").unwrap()
 }
 
@@ -29,7 +29,7 @@ fn assert_same_outcome(after: &wz_ir::InterpOutcome, before: &wz_ir::InterpOutco
 }
 
 /// Emits `n` pure wrapping additions to build a realistic non-trivial block body.
-fn emit_arith_chain(
+pub(super) fn emit_arith_chain(
     fb: &mut wz_ir::FunctionBuilder<'_>,
     mut acc: wz_ir::ValueId,
     step: wz_ir::ValueId,
