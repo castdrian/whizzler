@@ -1468,12 +1468,8 @@ impl OptPipeline {
         pipe.add_module_then_cleanup(
             InlinePass,
             vec![
-                Box::new(SroaMem2RegPass),
-                Box::new(InstCombinePass),
-                Box::new(GvnPass),
-                Box::new(SccpPass),
-                Box::new(CfgSimplifyPass),
-                Box::new(DseAdcePass),
+                Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(GvnPass),
+                Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
             ],
         );
         pipe.add_module_pass(InvokeToCallPass);
@@ -1638,6 +1634,7 @@ impl OptPipeline {
                 vec![Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
         }
+        pipe.add_function_pass(crate::passes::compare_scaled::CompareScaledPass);
         pipe.add_function_pass(ReassocPass);
         pipe.add_function_pass(GvnPass);
         if matches!(level, OptLevel::Aggressive) {
@@ -1755,10 +1752,7 @@ impl OptPipeline {
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
-            pipe.add_module_then_cleanup(
-                crate::passes::FramelessFastPathSplitPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_module_then_cleanup(crate::passes::FramelessFastPathSplitPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(
                 NarrowLoopArrayPass,
                 vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1774,6 +1768,7 @@ impl OptPipeline {
                 vec![Box::new(LoopRotatePass), Box::new(CfgSimplifyPass), Box::new(GvnPass), Box::new(DseAdcePass)],
             );
         }
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) && target.arch == Arch::AArch64 { pipe.add_function_then_cleanup(crate::passes::index_bias::IndexBiasPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(DseAdcePass)]); }
         // Run SLP after cold-slot promotion and array narrowing so wide
         // stores never inhibit scalar promotion of structures like VecDeque.
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
@@ -1790,9 +1785,12 @@ impl OptPipeline {
         pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) && target.arch == Arch::AArch64 { pipe.add_function_pass(crate::passes::compare_shift::CompareShiftPass); }
         pipe.add_function_pass(SinkColdDefsPass);
         if level == OptLevel::Aggressive && matches!(target.arch, Arch::AArch64 | Arch::X86_64) {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);
+            pipe.add_function_pass(crate::passes::shift_pairs::ShiftPairsPass);
+            pipe.add_function_pass(crate::passes::shifted_ranges::ShiftedRangesPass);
         }
         pipe.add_function_pass(MaterializeColdBlocksPass);
     }
