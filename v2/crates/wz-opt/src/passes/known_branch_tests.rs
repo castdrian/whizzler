@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use wz_ir::{FuncId, InterpConfig, InterpValue, Interpreter, parse_module, verify_module};
+use wz_ir::{FuncId, InterpConfig, InterpValue, Interpreter, ValueRange, parse_module, verify_module};
 
 use super::*;
 use crate::passes::{CfgSimplifyPass, DseAdcePass, GvnPass, InstCombinePass};
@@ -47,9 +47,7 @@ fn branches(module: &Module) -> usize {
         .count()
 }
 
-#[test]
-fn a_path_that_knows_the_answer_skips_the_test() {
-    let source = "target = \"aarch64-apple-darwin\"
+const DECIDED: &str = "target = \"aarch64-apple-darwin\"
 func @f(%x: i64) -> i64 {
 bb0:
   %zero: i64 = const.i64 0
@@ -73,9 +71,24 @@ bb5:
   %sent: i64 = add.wrap %value, %found
   ret %sent
 }";
-    let mut module = parse_module(source).unwrap();
-    assert!(send(&mut module, source));
+
+#[test]
+fn a_path_that_knows_the_answer_skips_the_test() {
+    let mut module = parse_module(DECIDED).unwrap();
+    assert!(send(&mut module, DECIDED));
     assert_eq!(branches(&module), 1);
+}
+
+#[test]
+fn a_removed_test_takes_its_metadata_along() {
+    let mut module = parse_module(DECIDED).unwrap();
+    let func = module.defined_func_mut(FuncId::new(0)).unwrap();
+    let merge = BlockId::new(3);
+    let found = func.insts[func.blocks[merge.index()].first_inst.index()].result;
+    func.set_branch_weight(merge, 100, 1);
+    func.set_value_range(found, ValueRange::new(0, 1));
+    verify_module(&module).unwrap();
+    assert!(send(&mut module, DECIDED));
 }
 
 #[test]

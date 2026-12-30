@@ -11,7 +11,8 @@ use wz_target::OptLevel;
 use super::cfg_simplify::{block_has_eh_pad, const_along_pred_with_term};
 use super::known_branch_values::Joiner;
 use super::util::{
-    for_each_inst_value_use, remove_phi_incoming, replace_terminator_target, replace_use_in_inst,
+    batch_unlink_insts_clean, for_each_inst_value_use, remove_phi_incoming, replace_terminator_target,
+    replace_use_in_inst,
 };
 use crate::analysis::{CfgInfo, DomTree};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
@@ -331,9 +332,8 @@ fn remove_block(func: &mut Function, block: BlockId, joiner: &mut Joiner) {
         joiner.remove_edge(block, to);
     }
     let insts: Vec<InstId> = func.block_insts(block).collect();
-    for id in insts {
-        func.unlink_inst(id);
-    }
+    batch_unlink_insts_clean(func, &insts);
+    func.branch_weights.retain(|&(at, ..)| at != block);
     func.append_inst(
         block,
         Inst {

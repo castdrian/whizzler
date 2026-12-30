@@ -8,7 +8,8 @@ use wz_target::OptLevel;
 
 use super::cfg_simplify::const_along_pred_with_term;
 use super::util::{
-    const_int_of, for_each_inst_value_use, insert_const_int_before, replace_all_uses_with, value_use_counts,
+    const_int_of, for_each_inst_value_use, insert_const_int_before, replace_all_uses_with, unlink_inst_clean,
+    value_use_counts,
 };
 use crate::analysis::CfgInfo;
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
@@ -219,12 +220,12 @@ fn replace(func: &mut Function, block: BlockId, id: InstId, preds: &[BlockId], a
     let at = func.insert_inst_before(func.blocks[block.index()].first_inst, phi);
     func.values[result.index()].def = at.raw();
     replace_all_uses_with(func, old, result);
-    func.unlink_inst(id);
+    unlink_inst_clean(func, id);
 }
 
 #[cfg(test)]
 mod tests {
-    use wz_ir::{FuncId, InterpConfig, InterpValue, Interpreter, parse_module, verify_module};
+    use wz_ir::{FuncId, InterpConfig, InterpValue, Interpreter, ValueRange, parse_module, verify_module};
 
     use super::*;
 
@@ -280,6 +281,18 @@ bb3:
         assert_eq!(selects_left(&program(("%on", "%off"), "  ret %p")), 0);
         let two = "  %q: i64 = select %flag, %five, %z\n  %r: i64 = xor %p, %q\n  ret %r";
         assert_eq!(selects_left(&program(("%off", "%on"), two)), 0);
+    }
+
+    #[test]
+    fn a_replaced_select_takes_its_range_along() {
+        let mut module = parse_module(&program(("%on", "%off"), "  ret %p")).unwrap();
+        let func = module.defined_func_mut(FuncId::new(0)).unwrap();
+        let select = func.block_insts(BlockId::new(3)).find(|id| func.insts[id.index()].op == Opcode::Select);
+        let picked = func.insts[select.unwrap().index()].result;
+        func.set_value_range(picked, ValueRange::new(0, 1 << 40));
+        verify_module(&module).unwrap();
+        assert!(pick_on_the_way_in(module.defined_func_mut(FuncId::new(0)).unwrap()));
+        verify_module(&module).unwrap();
     }
 
     #[test]
