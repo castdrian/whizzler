@@ -59,6 +59,7 @@ pub mod scan_unroll;
 mod scan_unroll_short;
 pub mod sccp;
 pub mod simd_loop_vec;
+pub mod sink_step;
 pub mod sink;
 pub mod small_unroll;
 pub mod slp_vec;

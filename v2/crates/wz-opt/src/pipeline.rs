@@ -1755,10 +1755,7 @@ impl OptPipeline {
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
-            pipe.add_module_then_cleanup(
-                crate::passes::FramelessFastPathSplitPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_module_then_cleanup(crate::passes::FramelessFastPathSplitPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(
                 NarrowLoopArrayPass,
                 vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1790,6 +1787,7 @@ impl OptPipeline {
         pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) { pipe.add_function_pass(crate::passes::sink_step::SinkStepPass); }
         pipe.add_function_pass(SinkColdDefsPass);
         if level == OptLevel::Aggressive && matches!(target.arch, Arch::AArch64 | Arch::X86_64) {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);
