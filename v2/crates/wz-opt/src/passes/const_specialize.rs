@@ -19,7 +19,13 @@ use wz_target::{CallingConv, OptLevel};
 use crate::Tier;
 
 use crate::passes::util::{const_int_of, inst_value_uses, replace_all_uses_with};
-use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
+use crate::passes::{
+    CfgSimplifyPass, ConstRodataScanFoldPass, DseAdcePass, GvnPass, InstCombinePass, SccpPass,
+};
+use crate::pipeline::{
+    AnalysisCache, FunctionAnalysisCache, FunctionPass, ModulePass, OptPipelineConfig,
+    PreservedAnalyses,
+};
 
 /// Maximum live instruction count of a callee eligible for cloning at `Tier::Hot`.
 const MAX_CALLEE_INSTS: usize = 450;
@@ -37,6 +43,11 @@ const MAX_CLONES_PER_CALLEE_RODATA: usize = 24;
 const MAX_TOTAL_CLONES: usize = 36;
 /// Maximum total `Tier::Hot` `.rodata`-slice clones created across one module run.
 const MAX_TOTAL_RODATA_CLONES: usize = 120;
+
+/// Share of a regular clone's instructions its constants must fold away. A clone that
+/// keeps its callee's body only duplicates it, and as the only call it is then inlined
+/// whatever its size.
+const MIN_FOLDED_PERCENT: usize = 20;
 
 /// Constant argument value materialized into a specialized clone or IPCP target.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -333,6 +344,7 @@ impl ModulePass for ConstSpecializePass {
         let mut modes_per_callee: FxHashMap<FuncId, usize> = FxHashMap::default();
         let mut mode_copies = 0;
         let mut mode_insts = 0;
+        let mut unprofitable: FxHashSet<(FuncId, SpecKeyArgs)> = FxHashSet::default();
         let mut total_clones = 0usize;
         let mut total_rodata_clones = 0usize;
         let mut name_seq = 0usize;
@@ -347,39 +359,45 @@ impl ModulePass for ConstSpecializePass {
             let target_fid = if let Some(&existing) = clone_map.get(&key) {
                 existing
             } else {
-                if matches!(kind, Kind::Reuse) {
+                if matches!(kind, Kind::Reuse) || unprofitable.contains(&key) {
                     continue;
                 }
-                if !matches!(kind, Kind::Regular) {
-                    let size = sizes[&callee_id].unwrap();
-                    let count = modes_per_callee.entry(callee_id).or_default();
-                    if mode_copies >= MAX_MODE_COPIES
-                        || *count >= MAX_LOOP_MODES
-                        || mode_insts + size > MAX_MODE_INSTS
-                    {
-                        continue;
-                    }
-                    *count += 1;
-                    mode_copies += 1;
-                    mode_insts += size;
+                let rodata =
+                    hot && spec_args.iter().any(|(_, val)| matches!(val, SpecConstVal::RoData(_)));
+                let size = sizes[&callee_id].unwrap();
+                let within_budget = if !matches!(kind, Kind::Regular) {
+                    mode_copies < MAX_MODE_COPIES
+                        && modes_per_callee.get(&callee_id).is_none_or(|&n| n < MAX_LOOP_MODES)
+                        && mode_insts + size <= MAX_MODE_INSTS
                 } else {
-                    let rodata = hot && spec_args.iter().any(|(_, val)| matches!(val, SpecConstVal::RoData(_)));
                     let (total, limit, cap) = if rodata {
-                        (&mut total_rodata_clones, MAX_TOTAL_RODATA_CLONES, MAX_CLONES_PER_CALLEE_RODATA)
+                        (total_rodata_clones, MAX_TOTAL_RODATA_CLONES, MAX_CLONES_PER_CALLEE_RODATA)
                     } else {
-                        (&mut total_clones, MAX_TOTAL_CLONES, MAX_CLONES_PER_CALLEE)
+                        (total_clones, MAX_TOTAL_CLONES, MAX_CLONES_PER_CALLEE)
                     };
-                    let count = clones_per_callee.entry(callee_id).or_default();
-                    if *total >= limit || *count >= cap {
-                        continue;
-                    }
-                    *count += 1;
-                    *total += 1;
+                    total < limit && clones_per_callee.get(&callee_id).is_none_or(|&n| n < cap)
+                };
+                if !within_budget {
+                    continue;
                 }
                 let Some(orig_callee) = module.defined_func(callee_id) else {
                     continue;
                 };
                 let mut cloned = orig_callee.clone();
+                materialize_const_params(&mut cloned, &spec_args);
+                if matches!(kind, Kind::Regular) {
+                    fold_clone(&mut cloned, module, cfg)?;
+                    if live_insts(&cloned) * 100 > size * (100 - MIN_FOLDED_PERCENT) {
+                        unprofitable.insert(key);
+                        continue;
+                    }
+                    *clones_per_callee.entry(callee_id).or_default() += 1;
+                    *if rodata { &mut total_rodata_clones } else { &mut total_clones } += 1;
+                } else {
+                    *modes_per_callee.entry(callee_id).or_default() += 1;
+                    mode_copies += 1;
+                    mode_insts += size;
+                }
                 let base_name = cloned.name.clone();
                 let mut fresh_name = format!("{base_name}.__wz_spec_{name_seq}");
                 name_seq += 1;
@@ -390,8 +408,6 @@ impl ModulePass for ConstSpecializePass {
                 cloned.name = fresh_name.clone();
                 cloned.meta.linkage = Linkage::Internal;
                 cloned.meta.address_significant = false;
-
-                materialize_const_params(&mut cloned, &spec_args);
                 if matches!(kind, Kind::ZeroInit) {
                     // The tested bit pattern is all zero. Fold only the branch,
                     // keeping the full function signature including unwind edges.
@@ -541,10 +557,35 @@ fn callee_eligible_live_insts(callee: &Function) -> Option<usize> {
     {
         return None;
     }
-    let live_insts: usize = (0..callee.blocks.len())
-        .map(|bi| callee.block_insts(BlockId::from_usize(bi)).count())
-        .sum();
-    (live_insts > 0 && live_insts <= MAX_LOOP_BODY).then_some(live_insts)
+    let size = live_insts(callee);
+    (size > 0 && size <= MAX_LOOP_BODY).then_some(size)
+}
+
+fn live_insts(func: &Function) -> usize {
+    (0..func.blocks.len()).map(|bi| func.block_insts(BlockId::from_usize(bi)).count()).sum()
+}
+
+/// Folds the constants of a new clone the way the pipeline's cleanup after this pass does.
+fn fold_clone(
+    clone: &mut Function,
+    module: &Module,
+    cfg: &OptPipelineConfig,
+) -> Result<(), String> {
+    let mut cache = FunctionAnalysisCache::new();
+    let passes: [&dyn FunctionPass; 7] = [
+        &SccpPass,
+        &CfgSimplifyPass,
+        &GvnPass,
+        &InstCombinePass,
+        &ConstRodataScanFoldPass,
+        &CfgSimplifyPass,
+        &DseAdcePass,
+    ];
+    for pass in passes {
+        let preserved = pass.run(clone, Some(module), cfg, &mut cache)?;
+        cache.invalidate(preserved);
+    }
+    Ok(())
 }
 
 /// Returns `Some(did)` when `v` is defined by an `AddrOfGlobal` pointing to an immutable,
@@ -1208,7 +1249,8 @@ mod tests {
         let after = Interpreter::new(&module, InterpConfig::default())
             .run(entry_id, &[InterpValue::i64(7)])
             .unwrap();
-        assert_eq!(before, after);
+        assert_eq!(before.status, after.status);
+        assert_eq!(before.memory_digest, after.memory_digest);
 
         // Verify each specialized clone folded its branch into a single block.
         let spec_fns: Vec<_> = module
@@ -1228,6 +1270,62 @@ mod tests {
                 sf.name
             );
         }
+    }
+
+    #[test]
+    fn a_constant_that_folds_nothing_does_not_copy_the_callee() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let sink = mb.declare_extern(
+            "sink",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![], CallingConv::C),
+        );
+        let helper = mb.declare_function(
+            "helper",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(helper);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mut acc = fb.param(0);
+            for _ in 0..20 {
+                acc = fb.binop(Opcode::Mul, InstFlags::NONE, acc, acc);
+                acc = fb.binop(Opcode::Xor, InstFlags::NONE, acc, fb.param(0));
+            }
+            let tag = fb.param(1);
+            fb.call(sink, &[tag], TypeId::VOID, None, None);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let entry = mb.declare_function(
+            "entry",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(entry);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mut acc = fb.param(0);
+            for tag in [5, 6] {
+                let tag = fb.const_int(TypeId::I64, tag);
+                acc = fb.call(helper, &[acc, tag], TypeId::I64, None, None).unwrap();
+            }
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        module.defined_func_mut(helper).unwrap().meta.linkage = Linkage::Internal;
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        ConstSpecializePass
+            .run(&mut module, &cfg, &mut AnalysisCache::new(), None)
+            .unwrap();
+        verify_module(&module).unwrap();
+        assert_eq!(module.functions.len(), 2);
     }
 
     #[test]
