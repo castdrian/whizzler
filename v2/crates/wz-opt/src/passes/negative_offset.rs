@@ -8,6 +8,7 @@
 use wz_ir::{BlockId, Function, ICmpPred, InstFlags, InstId, Module, Opcode, TypeId, ValueId};
 use wz_target::{Arch, OptLevel};
 
+use super::sign_constants::spread_sign;
 use crate::passes::heap_opt::insert_binop_before;
 use crate::passes::util::{
     const_int_of, insert_const_int_before, unlink_inst_clean, value_use_counts,
@@ -61,6 +62,8 @@ fn mask_offsets(func: &mut Function) -> bool {
             if let Some(found) = matched(func, &uses, select) {
                 rewrite(func, select, &found);
                 changed = true;
+            } else {
+                changed |= spread_sign(func, &uses, select);
             }
         }
     }
@@ -74,7 +77,7 @@ fn def_with(func: &Function, value: ValueId, op: Opcode) -> Option<InstId> {
 }
 
 /// The value that `condition` compares with zero, and whether it holds for negative values.
-fn sign_test(func: &Function, condition: ValueId, bits: u8) -> Option<(ValueId, bool)> {
+pub(super) fn sign_test(func: &Function, condition: ValueId, bits: u8) -> Option<(ValueId, bool)> {
     let test = func.insts[def_with(func, condition, Opcode::ICmp)?.index()];
     let &[x, limit] = func.inst_raw_operands(&test) else {
         return None;

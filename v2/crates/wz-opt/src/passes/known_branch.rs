@@ -9,6 +9,7 @@ use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Module, Opcode, ValueFla
 use wz_target::OptLevel;
 
 use super::cfg_simplify::{block_has_eh_pad, const_along_pred_with_term};
+use super::disproved_hints::Hints;
 use super::known_branch_values::Joiner;
 use super::util::{
     batch_unlink_insts_clean, for_each_inst_value_use, remove_phi_incoming, replace_terminator_target,
@@ -41,7 +42,9 @@ impl FunctionPass for KnownBranchPass {
         if matches!(cfg.level, OptLevel::None | OptLevel::Less) || func.blocks.len() < 4 {
             return Ok(PreservedAnalyses::ALL);
         }
+        let mut hints = Hints::watch(func);
         Ok(if send_known_branches(func) {
+            hints.settle(func);
             PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::EFFECTS)
         } else {
             PreservedAnalyses::ALL

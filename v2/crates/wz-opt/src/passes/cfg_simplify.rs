@@ -16,6 +16,7 @@ use wz_ir::{
     ValueId,
 };
 
+use super::disproved_hints::Hints;
 use crate::analysis::{CfgInfo, DomTree, EffectKind, LoopForest, classify_inst_effect};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
@@ -167,6 +168,7 @@ impl FunctionPass for CfgSimplifyPass {
         }
 
         let mut any_changed = false;
+        let mut hints = Hints::watch(func);
         let ptr_bits = (cfg.target.target.pointer_bytes() * 8) as u8;
         let mut cfg_shape_changed = false;
         let mut last_round_changed = false;
@@ -274,7 +276,9 @@ impl FunctionPass for CfgSimplifyPass {
 
                 if (!pruned_initial || cfg_dirty) && func.blocks.len() > 1 {
                     pruned_initial = true;
+                    hints.settle(func);
                     if prune_unreachable_blocks_no_eh_scrub(func) {
+                        hints = Hints::watch(func);
                         shared_cfg = None;
                         shared_dom = None;
                         shared_val_uses.invalidate();
@@ -619,6 +623,7 @@ impl FunctionPass for CfgSimplifyPass {
             }
         }
 
+        hints.settle(func);
         shared_val_uses.return_to_tls();
         flush_dirty_branch_weights(func, &mut dirty_bw);
         flush_dirty_value_ranges(func, &mut dirty_vr);
